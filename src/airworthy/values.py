@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 from .analysis import (
     AICall, Binding, FUNCTIONS, Module, Project, SERVER_OPTIONS, State, Target, attr_name, given, is_none, keyword,
@@ -88,6 +89,7 @@ class Values:
         self._tests: dict[tuple, tuple[bool, set[ast.AST]]] = {}
         self._filled: dict[tuple[Module, str], set[Binding]] = {}
         self.outcomes: dict[tuple, tuple[frozenset, frozenset]] = {}  # kept by later.follow
+        self.graphs: Any = None  # kept by graphs.graphs_of
 
     def option(self, module: Module, call: ast.Call, names: tuple[str, ...], timeout: bool = False) -> Option:
         """An option on one call. `module` is where the call most likely is."""
@@ -299,11 +301,23 @@ class Values:
             made = self.objects(module, func.value)
             if binding is not None:
                 self._objects[binding] = made
-        if any(isinstance(m, Made) and owner in self._bases(m.owner) for m in made):
+        if any(isinstance(m, Made) and owner in self.bases(m.owner) for m in made):
             return True
         return False if made and all(m is _SOMETHING_ELSE for m in made) else None
 
-    def _bases(self, owner: ast.ClassDef) -> list[ast.ClassDef]:
+    def methods_behind(self, module: Module, expr: ast.Attribute) -> list[Written]:
+        """The project's methods that `x.name` may be. If it is not certain what x is, all those with the name."""
+        methods = [(m, f) for m, f in self.project.functions.get(expr.attr, ()) if isinstance(m.scope(f), ast.ClassDef)]
+        made = self.objects(module, expr.value) if methods else []
+        if made and all(m is _SOMETHING_ELSE for m in made):
+            return []
+        owners = [m.owner for m in made if isinstance(m, Made)]
+        if not owners or len(owners) < len(made) or any(map(self.project.may_be_any_class, owners)):
+            return methods
+        family = {each for owner in owners for each in self.project.family(owner)}
+        return [(m, f) for m, f in methods if m.scope(f) in family]
+
+    def bases(self, owner: ast.ClassDef) -> list[ast.ClassDef]:
         """A class and the project classes it inherits from."""
         found = [owner]
         for each in found:  # grows as it goes
@@ -316,8 +330,10 @@ class Values:
         """The project class that a name stands for."""
         name = expr.attr if isinstance(expr, ast.Attribute) else getattr(expr, "id", "")
         named = self.project.classes_named.get(name, ())
-        if len(named) != 1 or module.binding(expr) is not None:
+        if module.binding(expr) is not None:
             return None
+        if len(named) != 1:
+            return self.project.find_class(module, expr) if named else None
         dotted = module.qualname(expr)
         if dotted is None:
             return named[0] if isinstance(expr, ast.Name) else None
@@ -383,7 +399,7 @@ class Values:
             return _SOMETHING_ELSE if dotted.rpartition(".")[2][:1].isupper() and not call.args else None
         home, definition = function
         declared = self._declared(home, definition.returns) if definition.returns is not None else None
-        if isinstance(declared, Made):
+        if isinstance(declared, Made) and not self.project.may_be_any_class(declared.owner):
             return declared
         return [(home, value) for value in home.returned.get(definition, ()) if value is not None] or None
 
@@ -449,7 +465,7 @@ class Values:
 
     def _attribute(self, owner: ast.ClassDef, name: str) -> Binding | None:
         """What a class, or one it inherits from, gives an attribute of its objects."""
-        for each in self._bases(owner):
+        for each in self.bases(owner):
             binding = self.project.classes[each].binding_in(each, "self." + name)
             if binding is not None:
                 return binding

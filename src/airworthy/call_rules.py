@@ -21,8 +21,10 @@ from .analysis import (
 )
 from .deadlines import Deadlines
 from .findings import Edit, Finding, Unchecked
+from .graphs import Inside, graphs_of, loop_in
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
 from .loops import Ends, Loop, is_endless, loop_ends, loop_test
+from .tracing import Tracing
 from .values import MISSING, Option, Values
 
 TIMEOUT = ("timeout", "request_timeout")
@@ -59,11 +61,11 @@ def check_calls(project: Project, options: FixOptions) -> tuple[list[Finding], l
     values = Values(project)
     timeouts, unknown_timeouts = check_timeouts(project, options, values)
     tokens, unknown_tokens = check_tokens(project, options, values)
+    failures, unknown_failures = check_failures(project, values)
     findings = [
-        *timeouts, *check_failures(project, values), *tokens, *check_logging(project, values),
-        *check_step_limits(project, values),
+        *timeouts, *failures, *tokens, *check_logging(project, values), *check_step_limits(project, values),
     ]
-    return findings, unknown_timeouts + unknown_tokens
+    return findings, unknown_timeouts + unknown_failures + unknown_tokens
 
 
 # Why a setting could not be checked.
@@ -80,6 +82,7 @@ _LIMIT_LATER = "max_tokens is set in code that may not run before the model is u
 _PASSED_IN = "a client or model passed in may be used instead of the one created in the code"
 _ANOTHER = "something other than what was found here may be used in its place, and the change may not suit it"
 _MAYBE_LIMITED = "a time limit is set around a call that may be to this code, or to something else with the same name"
+_NODES_UNSEEN = "errors of the app's own are caught here, but what the graph's nodes raise could not be followed"
 _SERVICE_DEFAULT = "the older completions API applies a default that the library does not state"
 
 
@@ -708,6 +711,12 @@ def _caller_handling(values: Values, module: Module, function: ast.AST, depth: i
                 for m, c in calls.possible
             ):
                 result = Handling.UNKNOWN
+        runs = graphs_of(values).runs_of(function) if follow_up else []
+        if runs:  # it is a node of a graph, so its errors also appear where the graph is run
+            found = {_handling(values, run.module, *start(run), depth + 1) for run in runs}
+            found |= {result} if calls is not None and calls.known else set()
+            # Other code may run the graph too, so this is never proof that nothing handles them.
+            result = found.pop() if len(found) == 1 and found <= {Handling.YES, Handling.SWALLOWED} else Handling.UNKNOWN
         for local in around or ():
             result = _with_what_follows(local, result)
         kept[key] = result
@@ -755,8 +764,25 @@ def _raised_again_here(module: Module, node: ast.AST) -> bool:
     return False
 
 
-def check_failures(project: Project, values: Values) -> list[Finding]:
-    findings = []
+def _inside_graph(values: Values, call: AICall) -> Inside | None:
+    """What the nodes of a graph do about their own AI calls, if all of them can be seen."""
+    target = call.target
+    if target.api != "graph" or target.origin is None or target.module is None:
+        return None
+
+    def stops(module: Module, node: ast.AST) -> bool:
+        return _local_handling(values.project, module, node) in (Handling.YES, Handling.SWALLOWED)
+
+    def logs(module: Module, function: ast.AST) -> bool:
+        own = [n for n in ast.walk(function) if is_log_call(module, n)]
+        return bool(own or function.decorator_list) and _logs_around(values.project, module, function, own)[0]
+
+    return graphs_of(values).inside(target.module, target.origin, stops, logs)
+
+
+def check_failures(project: Project, values: Values) -> tuple[list[Finding], list[Unchecked]]:
+    findings: list[Finding] = []
+    unchecked: list[Unchecked] = []
     fix = (
         "Catch the library's base error (openai.APIError, groq.APIError), or the errors your "
         "LangChain model raises, and return a safe fallback."
@@ -796,6 +822,13 @@ def check_failures(project: Project, values: Values) -> list[Finding]:
                     possible or not call.visibly_streams,
                 ))
             continue
+        if call.target.api == "graph" and result != Handling.SWALLOWED:
+            inside = _inside_graph(values, call)
+            if inside is not None and inside.handled:
+                continue
+            if inside is None and _local_handling(project, call.module, node) == Handling.UNKNOWN:
+                unchecked.append(Unchecked(2, call.module.rel, call.node.lineno, _NODES_UNSEEN))
+                continue
         message = messages[result]
         if result in (Handling.UNKNOWN, Handling.NO) and _raised_again_here(call.module, call.node):
             message = raised_again[result]
@@ -806,7 +839,7 @@ def check_failures(project: Project, values: Values) -> list[Finding]:
         findings.append(
             Finding(2, severity, call.module.rel, call.node.lineno, message, fix, possible)
         )
-    return findings
+    return findings, unchecked
 
 
 # -- 3. token limits ------------------------------------------------------------
@@ -985,7 +1018,10 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
 _LOG_WORDS = {"log", "logs", "logger", "loggers", "logging"}
 _NOT_LOGS = ("catalog", "dialog", "blog", "backlog", "analog", "prolog", "epilog", "changelog")
 _LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "log", "success", "trace"}
-_TRACING = {"langsmith", "langfuse", "opentelemetry", "mlflow", "wandb", "traceloop", "phoenix", "logfire", "helicone"}
+_TRACING = {
+    "langsmith", "langfuse", "opentelemetry", "openinference", "mlflow", "wandb", "traceloop", "phoenix", "logfire",
+    "helicone",
+}
 # Methods that return a logger, called on another logger.
 _LOGGER_METHODS = {"bind", "unbind", "try_unbind", "new", "opt", "patch", "getChild"}
 # Whether each name is given a logger, because a file may use one name many times.
@@ -1148,6 +1184,7 @@ def _config_entries(module: Module, config: ast.AST) -> Iterator[tuple[Module, a
 
 def check_logging(project: Project, values: Values) -> list[Finding]:
     findings = []
+    tracing = Tracing(values)
     traced = any(
         v.split(".")[0] in _TRACING for m in project.app_modules for v in m.imports.values()
     )
@@ -1164,7 +1201,10 @@ def check_logging(project: Project, values: Values) -> list[Finding]:
             logged[place] = _logs_around(project, *place, module_logs[module].get(place[1], []))
         on_success, on_failure = logged[place]
         callbacks = _callbacks(values, call) if not on_success else State.MISSING
-        if on_success or callbacks is State.SET:
+        if on_success or callbacks is State.SET or tracing.records(call):
+            continue
+        inside = _inside_graph(values, call)
+        if inside is not None and inside.logged:
             continue
         elsewhere = bool(module_logs[module])
         if on_failure:
@@ -1315,6 +1355,7 @@ def _stops(item: ast.Call | None) -> Stops:
     return Stops.YES if setting(item, ("tool_name",)) in (State.MISSING, State.NONE) else Stops.MAYBE
 
 
+_LONGEST_WAY = 80  # characters of node names shown for a loop
 _NO_PRACTICAL_LIMIT = "about 10,000 steps (LangChain 1.7.1, LangGraph 1.3.6), which is no practical limit."
 
 
@@ -1351,6 +1392,10 @@ def check_step_limits(project: Project, values: Values) -> list[Finding]:
         stops = _middleware_stops(module, keyword(node, "middleware"))
         if stops is Stops.YES:
             continue
+        graph = graphs_of(values).read(module, node) if agent.api == "graph" else None
+        round_trip = loop_in(graph.edges) if graph is not None and graph.edges is not None else None
+        if round_trip == []:
+            continue  # every edge can be seen, and none leads back
         runs = [(call, _step_limit(values, call)) for call in users[node]]
         for call, steps in runs:
             if steps is Steps.LOST:
@@ -1367,7 +1412,14 @@ def check_step_limits(project: Project, values: Values) -> list[Finding]:
         fix = 'Pass config={"recursion_limit": 25} when running it.'
         if (module.qualname(node.func) or "").endswith(".create_agent"):  # the only one that takes middleware
             fix = fix[:-1] + ", or add ModelCallLimitMiddleware(run_limit=10)."
-        if agent.api == "graph":
+        if round_trip:
+            way = " -> ".join(round_trip)
+            text = (
+                f"This graph can loop{f' ({way})' if len(way) <= _LONGEST_WAY else ''}, and no step limit is set for it. "
+                "LangGraph's default allows about 10,000 steps (1.3.6). If the graph counts its own turns and stops, "
+                "that is a limit too."
+            )
+        elif agent.api == "graph":
             text = "No step limit is set for this graph. If it can loop, LangGraph's default allows about 10,000 steps (1.3.6)."
         elif stops is Stops.ONLY_REFUSES:
             text = (

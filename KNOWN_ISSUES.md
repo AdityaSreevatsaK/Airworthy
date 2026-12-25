@@ -60,8 +60,6 @@ AI calls:
   checked". If the subclass is in another file, a LangChain model's calls can be missed completely.
 - With an annotated parameter, `client or OpenAI(timeout=20)` is also listed as "could not be
   checked".
-- LangGraph graphs built in one chain, as in `StateGraph(...).add_node(...).compile()`, are not
-  recognised, so a missing step limit is not reported.
 - In a file that imports `openai`, a database call such as `survey.responses.create(...)` is taken
   for an AI call.
 - LangChain tools, such as `TavilySearch(...).invoke(q)`, are listed as AI calls that could not be
@@ -81,9 +79,13 @@ Rules:
 - **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
   "possible" even if their errors are handled. Context managers from other packages are assumed not
   to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
-  arguments, retries, or runs the function only under a condition.
+  arguments, retries, or runs the function only under a condition. If an error of the app's own is
+  caught around a LangGraph graph whose nodes cannot be followed, the run is listed as "could not be
+  checked".
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
-  `logger.warn(...)` does not count.
+  `logger.warn(...)` does not count. Tracing for a whole app stays "possible" if it is switched on
+  under `if __name__ == "__main__":`, in an async or decorated function, in one that is only passed
+  to other code (such as a FastAPI `lifespan`), or with Phoenix's `register(auto_instrument=True)`.
 - **Secrets (5):**
   - A key in a plain name such as `KEY` is missed if the name is assigned twice or the key is read
     from a dictionary, unless it has a known format.
@@ -91,7 +93,11 @@ Rules:
   - A plain word in a dictionary, as in `{"password": "sunshine"}`, is taken for a label.
 - **Model names (7):** a name passed as an argument to the project's own functions is not followed.
   For models of other providers, only names given as `model`, `model_name` or `model_id` count.
-- **Agent loops (8):** functions that call themselves are not checked.
+- **Agent loops (8):** functions that call themselves are not checked. A LangGraph graph that cannot
+  loop is still reported, as "possible", if any of these is out of sight: a node or tool, a path
+  function's destinations, a node name (such as one from an enum), or what else is done to the graph.
+  That includes a graph kept on `self`, and any node that returns a `Command`. A visible loop is
+  reported even if a counter in the state stops it.
 - **Personal data (9):** streamed chunks, printed answers and text rewritten by another function are
   not followed.
 - **Answer tests (10):** tests that go through a web endpoint are not recognised, so the finding

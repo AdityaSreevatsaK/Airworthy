@@ -1107,7 +1107,7 @@ class Project:
     def has_subclasses(self, owner: ast.ClassDef) -> bool:
         return bool(self._below.get(owner))
 
-    def _family(self, owner: ast.ClassDef) -> set[ast.ClassDef]:
+    def family(self, owner: ast.ClassDef) -> set[ast.ClassDef]:
         """The classes whose code runs for objects that have this class's methods.
 
         These are the class, everything based on it, and all the classes that those are based on.
@@ -1115,6 +1115,11 @@ class Project:
         if owner not in self._families:
             self._families[owner] = _reach(_reach({owner}, self._below), self._above)
         return self._families[owner]
+
+    def may_be_any_class(self, owner: ast.ClassDef) -> bool:
+        """Whether objects said to be of this class may be from a class that is not based on it, as with a Protocol."""
+        bases = [base for each in self._line(owner) for base in each.bases]
+        return any(_last_name(b.value if isinstance(b, ast.Subscript) else b) == "Protocol" for b in bases)
 
     def _line(self, owner: ast.ClassDef) -> set[ast.ClassDef]:
         """A class and everything that it is based on."""
@@ -1188,7 +1193,7 @@ class Project:
     def _is_foreign(self, module: Module, expr: ast.AST) -> bool:
         """Whether a name was imported from another package."""
         origins = module.origins(expr)
-        return bool(origins) and not any(map(self._starts_here, origins))
+        return bool(origins) and not any(map(self.starts_here, origins))
 
     def _is_foreign_type(self, module: Module, annotation: ast.AST) -> bool:
         """Whether an annotation rules out objects of the project's classes, unlike Any or a type they are based on."""
@@ -1259,7 +1264,7 @@ class Project:
             root = root.value
         if isinstance(root, ast.Name) and module.binding(root) is None:
             origins = module.origins(func)
-            if origins and not any(self._starts_here(origin) for origin in origins):
+            if origins and not any(self.starts_here(origin) for origin in origins):
                 return False  # such as subprocess.run, or a function imported from another package
             if origins:
                 return True
@@ -1268,7 +1273,7 @@ class Project:
         methods = {isinstance(m.scope(f), ast.ClassDef) for m, f in self.functions[name]}
         return isinstance(func, ast.Attribute) in methods  # `x.ask()` runs a method, and `ask()` does not
 
-    def _starts_here(self, dotted: str) -> bool:
+    def starts_here(self, dotted: str) -> bool:
         parts = dotted.split(".")
         return any(self._named(".".join(parts[:length])) for length in range(1, len(parts) + 1))
 
@@ -1486,7 +1491,7 @@ class Project:
             return False
         calls = [call for _, call in self.callers.get(name, ())]
         if makes:  # with cls(...) or type(self)(...)
-            family = self._family(owner)
+            family = self.family(owner)
             calls += [call for near, call in self._self_made if _class_around(near, call) in family]
         positional = [*spec.posonlyargs, *spec.args]
         place = positional.index(parameter) - in_class if parameter in positional else None
@@ -1582,7 +1587,7 @@ class Project:
         if key in self._rivals:
             return self._rivals[key]
         private = _is_private(name)  # Python keeps these apart for each class
-        family = {owner} if private else self._family(owner)
+        family = {owner} if private else self.family(owner)
         nearest = [owner] if self._gives(owner, name) else [place[1] for place in self._providers(owner, name)]
         ways = {near: _how_set(self.classes[near], near, name) for near in nearest}
         rivals: list[_Rival] = []
@@ -1908,7 +1913,7 @@ class Project:
     ) -> _Found:
         """One of the values in a dictionary or list."""
         found, contents = ask(self._expression, module, holder), ask(self._contents, module, holder)
-        written = self._dictionary(module, holder)
+        written = self.dictionary(module, holder)
         entry = _entry(written[1], key) if written is not None else None
         defaults = [ask(self._expression, module, default)] if default is not None and not is_none(default) else []
         chosen = ask(self._expression, written[0], entry) if entry is not None else None
@@ -1932,14 +1937,14 @@ class Project:
         """Every value in a dictionary, when it is not known which one is used."""
         return _any_of([ask(self._expression, module, value) for value in written.values if not is_none(value)])
 
-    def _dictionary(self, module: Module, holder: ast.AST) -> tuple[Module, ast.Dict] | None:
+    def dictionary(self, module: Module, holder: ast.AST) -> tuple[Module, ast.Dict] | None:
         """The dictionary behind an expression, if it is written out in full and nothing seems to change it."""
         keys: list[ast.expr] = []
         while isinstance(holder, ast.Subscript):  # one inside another, as in `parts["models"]["main"]`
             keys.append(holder.slice)
             holder = holder.value
         if isinstance(holder, (ast.Name, ast.Attribute)):
-            behind = self._bindings_behind(module, holder)
+            behind = self.bindings_behind(module, holder)
             name = _last_name(holder)
             if len(behind) != 1 or module.partly_hidden(holder) or name in module.refilled | behind[0].module.refilled:
                 return None
@@ -1970,7 +1975,7 @@ class Project:
         """What a list or dictionary holds, as far as the code shows. With a target, it holds a model or chain."""
         seen = True
         if isinstance(value, (ast.Name, ast.Attribute)):
-            bindings = self._bindings_behind(module, value)
+            bindings = self.bindings_behind(module, value)
             seen = bool(bindings) and _last_name(value) not in module.refilled
             found = [ask(self._contents_given, binding) for binding in bindings]
         elif isinstance(value, ast.Starred):
@@ -1987,7 +1992,7 @@ class Project:
     def _contents_given(self, ask: _Ask, binding: Binding) -> _Found:
         return _together([ask(self._contents, binding.module, value) for value in binding.values])
 
-    def _bindings_behind(self, module: Module, expr: ast.AST) -> list[Binding]:
+    def bindings_behind(self, module: Module, expr: ast.AST) -> list[Binding]:
         """Where a name gets its values, including from another file or a base class."""
         owner = module.owner(expr)
         found = [module.binding(expr), *(self._imported_binding(module, origin) for origin in module.origins(expr))]
@@ -2040,6 +2045,11 @@ class Project:
         A function that only has the same name is not enough: an edit based on it could break the app.
         """
         return self._find(module, expr)
+
+    def find_class(self, module: Module, expr: ast.AST) -> ast.ClassDef | None:
+        """The same, for a class of the project."""
+        found = self._find(module, expr, classes=True)
+        return found[1] if found is not None else None
 
     def _find(self, module: Module, expr: ast.AST, classes: bool = False) -> tuple[Module, ast.AST] | None:
         """The same, for a function or a class."""
