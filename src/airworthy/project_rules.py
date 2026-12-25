@@ -113,7 +113,7 @@ def check_secrets(sources: list[SourceFile]) -> tuple[list[Finding], frozenset[s
         for secret in (*_keys_in_strings(file), *_named_secrets(file, modules), *_secrets_in_strings(file)):
             if is_distinctive(secret.value):
                 values.add(secret.value)
-            if secret.known_form or not secret.source.is_test or _is_random(secret.value):
+            if not secret.label and (secret.known_form or not secret.source.is_test or _is_random(secret.value)):
                 add(secret)
         # Too doubtful to report, but not to hide.
         doubtful = ((name, _literal_text(node)) for name, node in file.doubtful)
@@ -131,6 +131,7 @@ class _Secret:
     text: str
     possible: bool = True
     known_form: bool = False  # recognised by its form, not by its name
+    label: bool = False  # only a name, as in "API_KEY=": kept out of output to be safe, but not reported
 
 
 class _File:
@@ -273,7 +274,8 @@ def _named_secrets(file: _File, modules: dict[str, list[_File]]) -> Iterator[_Se
                 value = re.sub(r"^\w+ ", "", value)
             if _may_be_secret(name, value, doubtful):
                 text = f"'{secret_kind(name)}' is given a fixed value in the code ({len(value)} characters, hidden)."
-                yield _Secret(place.source, written.lineno, written.end_lineno or written.lineno, value, text)
+                label = not _may_be_secret(name, _without_sign(value), doubtful)
+                yield _Secret(place.source, written.lineno, written.end_lineno or written.lineno, value, text, label=label)
 
 
 def _fixed_values(
@@ -313,6 +315,13 @@ def _alternatives(node: ast.expr) -> list[ast.expr]:
         given = node.args[:1] if function in _WRAPPERS else node.args[1:] if function in _LOOKUPS_WITH_DEFAULT else []
         return [*given, *(k.value for k in node.keywords if k.arg in ("default", "default_factory"))]
     return []
+
+
+def _without_sign(value: str) -> str:
+    """The name in a label such as "OPENAI_API_KEY=" or "password:". Other text is returned as it is."""
+    name = value[:-1] if value.endswith(("=", ":")) else ""
+    is_name = _ENV_NAME.search(name) or re.fullmatch(r"[A-Z]+", name) or may_be_secret_name(name)
+    return name if is_name else value
 
 
 def _may_be_secret(name: str, value: str, loose: bool) -> bool:
