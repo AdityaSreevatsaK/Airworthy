@@ -88,17 +88,19 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
 - **Rule 2:** catching an error, logging it and raising it again counts as handled, unless every
   caller can be seen and none of them catches it. Raising it again without logging it does not
   count. For streamed answers, the place where the stream is read is checked too, because errors can
-  occur part-way through. Errors are followed through the nodes of a LangGraph graph to the place
-  where it is run.
-- **Rule 4:** tracing that is switched on once, as in `LangChainInstrumentor().instrument()`, counts
-  for the calls of that library. See [Limitations](#limitations).
+  occur part-way through. A run of a LangGraph graph is not reported if its nodes can be seen to
+  catch every failure of their AI calls.
 - **Rule 5:** only complete, random-looking keys in known formats are confirmed. Everything else is
   "possible". Placeholders, such as `api_key="ollama"` for a local server, are not reported.
 - **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
   is reported but not shown.
-- **Rule 8:** a LangGraph graph is reported if its edges lead back to an earlier node, or if some of
-  them cannot be read. It is always "possible", because a counter in the state may stop it. A graph
-  whose edges can all be read and never lead back is not reported.
+- **Rule 8:** a LangGraph graph is reported, as "possible", unless it can be seen that it never leads
+  back to an earlier node. For that, all of these have to hold:
+  - the graph is built in one function or file, which only adds to it and compiles it
+  - no edge is added under a condition, and every destination is written out where the edge is added,
+    or returned as plain text by a path function in the same file
+  - every node is a lambda or an undecorated function of the project, and returns only a dictionary
+    or plain value written in place, so it cannot return a `Command`.
 
 ### Supported LangChain models
 
@@ -207,10 +209,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   as web middleware, are not seen, so check findings marked "possible".
 - Any log line in the function that makes a call, or in a decorator from the same project, counts as
   logging, even if it records little. So does any LangChain callback. For a run of a LangGraph graph,
-  logging in the nodes that call the AI counts.
-- Tracing for a whole app is recognised for the OpenInference and OpenTelemetry instrumentors of
-  LangChain, OpenAI and Groq. It counts only if it is switched on without a condition, when each
-  program that uses the call is loaded. Whether the records are sent anywhere is not checked.
+  logging in every node that calls the AI counts too, if all the code behind the nodes can be seen.
 - Personal data is guessed from names such as `email` and from email addresses in text. It will miss
   some cases and flag some harmless ones.
 - Secrets are matched by known key formats, by names such as `api_key`, after the word "Bearer" and
@@ -228,8 +227,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - `source.py` reads the files, and `analysis.py` finds AI calls. `later.py` follows coroutines and
   streams to where they are awaited or read.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
-  settings, `deadlines.py` for limits set around a call, `loops.py` for hand-written agent loops,
-  `graphs.py` for LangGraph graphs and `tracing.py` for tracing of a whole app.
+  settings, `deadlines.py` for limits set around a call, `loops.py` for hand-written agent loops and
+  `graphs.py` for LangGraph graphs.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.

@@ -3,7 +3,7 @@
 Last updated 25 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app). All 501 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
+the tidy app). All 532 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
 set described below.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -83,12 +83,13 @@ Rules:
   to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
   arguments, retries, or runs the function only under a condition. So do calls inside a lambda or
   generator expression in any decorated function, even one that is used up before the function ends.
-  If an error of the app's own is caught around a LangGraph graph whose nodes cannot be followed, the
-  run is listed as "could not be checked".
+  A run of a LangGraph graph whose nodes catch every failure is still reported if a node calls
+  anything that is not plainly harmless, such as a method of the app's own class or another library.
+  An AI call in a node stays "possible" even if errors are caught where the graph is run.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
-  `logger.warn(...)` does not count. Tracing for a whole app stays "possible" if it is switched on
-  under `if __name__ == "__main__":`, in an async or decorated function, in one that is only passed
-  to other code (such as a FastAPI `lifespan`), or with Phoenix's `register(auto_instrument=True)`.
+  `logger.warn(...)` does not count. Tracing that is switched on once for a whole app, as with the
+  OpenInference and OpenTelemetry instrumentors for LangChain, OpenAI and Groq, is not recognised. The
+  calls it records are still reported.
 - **Secrets (5):**
   - A key in a plain name such as `KEY` is missed if the name is assigned twice or the key is read
     from a dictionary, unless it has a known format.
@@ -97,10 +98,11 @@ Rules:
 - **Model names (7):** a name passed as an argument to the project's own functions is not followed.
   For models of other providers, only names given as `model`, `model_name` or `model_id` count.
 - **Agent loops (8):** functions that call themselves are not checked. A LangGraph graph that cannot
-  loop is still reported, as "possible", if any of these is out of sight: a node or tool, a path
-  function's destinations, a node name (such as one from an enum), or what else is done to the graph.
-  That includes a graph kept on `self`, and any node that returns a `Command`. A visible loop is
-  reported even if a counter in the state stops it.
+  loop is still reported, as "possible", if something the check needs is not written in place. Common
+  cases are destinations kept in a constant or worked out, a graph that a function returns before it
+  is compiled or that is kept on `self`, methods or chains used as nodes, and nodes that return the
+  result of another function. A graph that does lead back is reported even if a counter in the state
+  stops it. A node that another file replaces with `setattr` is not noticed.
 - **Personal data (9):** streamed chunks, printed answers and text rewritten by another function are
   not followed.
 - **Answer tests (10):** tests that go through a web endpoint are not recognised, so the finding

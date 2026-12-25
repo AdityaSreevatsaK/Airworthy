@@ -678,212 +678,126 @@ def test_agent_step_limits(tmp_path, expected, code):
 
 GRAPH = SAFE + """from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.types import Command
 class Unavailable(Exception): pass
-g = StateGraph(dict)
-"""
-
-
-@pytest.mark.parametrize("expected, code", cases("""
-#: ok straight line
-g.add_edge(START, 'plan').add_edge('plan', 'answer').add_edge('answer', END)
-#: possible straight line with one edge back
-g.add_edge(START, 'plan').add_edge('plan', 'answer').add_edge('answer', 'plan')
-#: ok path map leads forward
-g.add_conditional_edges('plan', lambda s: s['kind'], {'a': 'answer', 'b': END})
-#: possible path map leads back
-g.add_edge('plan', 'answer').add_conditional_edges('answer', lambda s: s['ok'], {True: END, False: 'plan'})
-#: ok names from a dictionary and a loop
-ROUTES = {'bill': 'answer', 'other': 'answer'}
-g.add_conditional_edges('plan', lambda s: ROUTES[s['kind']], sorted(set(ROUTES.values())))
-for name in ('answer', 'other'): g.add_edge(name, END)
-#: possible the dictionary is filled in elsewhere
-ROUTES = {'bill': 'answer'}
-ROUTES[extra] = 'plan'
-g.add_conditional_edges('plan', lambda s: ROUTES[s['kind']], list(ROUTES.values()))
-#: ok destinations read from the path function
-def route(s): return 'answer' if s else END
-g.add_conditional_edges('plan', route)
-#: possible path function returns something out of sight
-def route(s): return s['next']
-g.add_conditional_edges('plan', route)
-#: possible tools_condition leads to tools and back
-g.add_node('tools', ToolNode([])).add_conditional_edges('plan', tools_condition).add_edge('tools', 'plan')
-#: possible a node chooses the next one through a helper
-from langgraph.types import Command
-def back(): return Command(goto='plan')
-def check(s): return back()
-g.add_node('check', check).add_edge('plan', 'check')
-#: possible a node of an inner graph leads out of it
-from langgraph.types import Command
-inner = StateGraph(dict)
-inner.add_node('leave', lambda s: Command(goto='plan', graph=Command.PARENT)).add_edge(START, 'leave')
-part = inner.compile()
-g.add_node('part', part).add_edge('plan', 'part')
-#: possible the tools are out of sight
-def add_tools(tools): g.add_node('tools', ToolNode(tools))
-add_tools(load())
-#: possible Send gets round the path map
-from langgraph.types import Send
-def route(s): return [Send('plan', s)]
-g.add_edge('plan', 'answer').add_conditional_edges('answer', route, {'end': END})
-#: possible other code is given the graph
-g.add_edge('plan', 'answer')
-add_more_edges(g)
-#: possible the edges of a zip cannot be told apart
-for a, b in zip(['plan', 'answer'], ['answer', 'other']): g.add_edge(a, b)
-"""))
-def test_a_graph_needs_a_step_limit_unless_it_cannot_loop(tmp_path, expected, code):
-    nodes = "def plan(s): return {'n': 1}\ndef answer(s): return {'a': llm.invoke('x')}\n"
-    code = f"{nodes}g.add_node(plan).add_node('answer', answer)\n{code}\ngraph = g.compile()\ngraph.invoke(q)\n"
-    assert judge(tmp_path, 8, GRAPH + code) == expected
-
-
-def test_a_visible_loop_is_named_but_stays_possible(tmp_path):
-    code = "g.add_node('a', lambda s: s).add_edge('a', 'b').add_edge('b', 'a')\ng.compile().invoke(q)\n"
-    (tmp_path / "app.py").write_text(GRAPH + code, encoding="utf-8")
-    [found] = [f for f in scan(tmp_path).findings if f.rule_id == 8]
-    assert "can loop (a -> b -> a)" in found.message and "If it can loop" not in found.message
-    assert found.possible and found.severity == "medium"  # a counter in the state may stop it
-
-
-RUN = "g.add_node('answer', answer)\ngraph = g.compile()\n"
-CAUGHT = RUN + "def main(q):\n    try: return graph.invoke(q)\n    except Unavailable: return 'sorry'\nmain(1)\n"
-
-
-@pytest.mark.parametrize("expected, code", cases("""
-#: ok the node catches everything
-def answer(s):
-    try: return {'a': llm.invoke(s)}
+def ask(s):
+    try: r = llm.invoke(s['q'])
     except Exception: return {'a': 'sorry'}
-RUN
-graph.invoke(q)
-#: possible the node catches nothing
-def answer(s): return {'a': llm.invoke(s)}
-RUN
-graph.invoke(q)
-#: ok handled where the graph is run
-def answer(s): return {'a': llm.invoke(s)}
-RUN
-try: graph.invoke(q)
-except Exception: print('sorry')
-#: possible only one of two runs is handled
-def answer(s): return {'a': llm.invoke(s)}
-RUN
-try: graph.invoke(q)
-except Exception: print('sorry')
-graph.invoke(q)
-#: ok turned into an error of the app that is caught around the graph
-class Provider:
-    def generate(self, q):
-        try: return llm.invoke(q)
-        except Exception as error: raise Unavailable() from error
-def get_provider(): return Provider()
-def answer(s): return {'a': get_provider().generate(s)}
-CAUGHT
-#: possible one of two helpers lets errors out
-class Provider:
-    def generate(self, q):
-        try: return llm.invoke(q)
-        except Exception as error: raise Unavailable() from error
-class Plain:
-    def generate(self, q): return llm.invoke(q)
-def pick(name): return Provider() if name else Plain()
-def answer(s): return {'a': pick(s).generate(s)}
-CAUGHT
-#: possible a second call in the node is not covered
-def answer(s):
-    try: first = llm.invoke(s)
-    except Exception: first = ''
-    return {'a': llm.invoke(first)}
-RUN
-graph.invoke(q)
-#: ok an async node is awaited inside its try
-async def ask(q): return await llm.ainvoke(q)
-async def answer(s):
-    try: return {'a': await ask(s)}
-    except Exception: return {'a': 'sorry'}
-RUN
-graph.invoke(q)
-#: possible a stream made in the try is read outside it
-def answer(s):
-    try: parts = llm.stream(s)
-    except Exception: parts = []
-    return {'a': [p for p in parts]}
-RUN
-graph.invoke(q)
-#: ok a decorated node, handled where the graph is run
-def timed(run):
-    def inner(*args): return run(*args)
-    return inner
-@timed
-def answer(s): return {'a': llm.invoke(s)}
-RUN
-try: graph.invoke(q)
-except Exception: print('sorry')
-#: possible a decorated node only returns code that calls the AI later
-def timed(run):
-    def inner(*args): return run(*args)
-    return inner
-@timed
-def answer(s): return {'a': lambda: llm.invoke(s)}
-RUN
-try: graph.invoke(q)
-except Exception: print('sorry')
-#: unchecked what the node calls is out of sight
-def make(run):
-    def answer(s):
-        run(s)
-        try: return {'a': llm.invoke(s)}
-        except Exception as error: raise Unavailable() from error
-    return answer
-answer = make(load())
-CAUGHT
-"""))
-def test_errors_are_followed_through_the_nodes_of_a_graph(tmp_path, expected, code):
-    code = f"{code}\n".replace("RUN\n", RUN).replace("CAUGHT\n", CAUGHT)
-    assert judge(tmp_path, 2, GRAPH + code) == expected
-
-
-@pytest.mark.parametrize("expected, code", cases("""
-#: ok the node logs
-def answer(s):
-    r = llm.invoke(s)
     logging.info('answered')
-    return {'a': r}
-#: possible only a node without an AI call logs
-def plan(s): logging.info('planning')
-def answer(s): return {'a': llm.invoke(s)}
-g.add_node(plan)
-#: possible the node logs failures only
-def answer(s):
+    return {'a': r.content}
+def other(s): return {'n': 1}
+g = StateGraph(dict)
+g.add_node('ask', ask)
+"""
+BUILD = "graph = g.compile()\n"
+
+
+def judge_graph(folder, rule, code):
+    """What one rule says about the graph itself, and not about the calls in its nodes."""
+    app, *files = re.split(r"^--- (\S+)\n", code, flags=re.MULTILINE)
+    for name, text in zip(files[::2], files[1::2]):
+        (folder / name).write_text(text, encoding="utf-8")
+    app = app.rstrip("\n") + "\n"
+    code = GRAPH + app + ("" if "g.compile()" in app else BUILD)
+    code += "" if "graph.invoke" in app else "graph.invoke(q)\n"
+    (folder / "app.py").write_text(code, encoding="utf-8")
+    result = scan(folder)
+    assert not result.unread
+    line = code[:code.index("graph.invoke(" if rule != 8 else "g.compile(")].count("\n") + 1
+    return [f for f in result.findings if f.rule_id == rule and f.file == "app.py" and f.line == line]
+
+
+@pytest.mark.parametrize("expected, code", cases("""
+#: ok:8 straight line
+g.add_edge(START, 'ask').add_edge('ask', END)
+#: possible:8 an edge leads back
+g.add_node('other', other).add_edge('ask', 'other').add_edge('other', 'ask')
+#: ok:8 path map leads forward
+g.add_conditional_edges('ask', lambda s: s['kind'], {'a': 'other', 'b': END})
+#: possible:8 path map leads back
+g.add_conditional_edges('ask', lambda s: s['ok'], {True: END, False: 'ask'})
+#: ok:8 the path function returns only names
+def route(s): return 'other' if s else END
+g.add_conditional_edges('ask', route)
+#: ok:8 edges added in a loop
+for name, after in [('ask', 'other'), ('other', END)]: g.add_edge(name, after)
+#: ok:8 tools that return text
+def look(q): return f'{q}'
+g.add_node('tools', ToolNode([look])).add_conditional_edges('ask', tools_condition).add_edge('tools', END)
+#: ok:2 the node catches everything
+#: possible:2 the node catches nothing
+def bad(s): return {'a': llm.invoke(s)}
+g.add_node('bad', bad)
+#: ok:2 its own error is caught around the run
+def convert(s):
+    try: return {'a': llm.invoke(s)}
+    except Exception as error: raise Unavailable() from error
+g.add_node('convert', convert)
+graph = g.compile()
+try: graph.invoke(q)
+except Unavailable: print('sorry')
+#: possible:2 its own error is not caught
+def convert(s):
+    try: return {'a': llm.invoke(s)}
+    except Exception as error: raise Unavailable() from error
+g.add_node('convert', convert)
+#: ok:4 the node logs
+#: possible:4 the node logs failures only
+def bad(s):
     try: return {'a': llm.invoke(s)}
     except Exception: logging.exception('failed')
+g.add_node('bad', bad)
 """))
-def test_logging_in_a_node_counts_for_the_graph(tmp_path, expected, code):
-    assert judge(tmp_path, 4, f"{GRAPH}{code}\n{RUN}graph.invoke(q)\n") == expected
+def test_a_graph_in_plain_sight_is_reported_only_for_its_gaps(tmp_path, expected, code):
+    answer, rule = expected.split(":")
+    found = judge_graph(tmp_path, int(rule), code)
+    assert [f.possible for f in found] == ([] if answer == "ok" else [True])
 
 
-INFERENCE = "from openinference.instrumentation"
-
-
-@pytest.mark.parametrize("expected, main, app", [
-    ("ok", f"{INFERENCE}.langchain import LangChainInstrumentor\nLangChainInstrumentor().instrument()", "llm.invoke(q)"),
-    ("ok", f"{INFERENCE}.openai import OpenAIInstrumentor\ndef setup(p):\n    t = OpenAIInstrumentor()\n"
-           "    t.instrument(tracer_provider=p)\nsetup(1)", ASK),
-    ("ok", "from opentelemetry.instrumentation.openai_v2 import OpenAIInstrumentor\nOpenAIInstrumentor().instrument()", ASK),
-    # It covers another library, may not run, or only has the same name.
-    ("possible", f"{INFERENCE}.openai import OpenAIInstrumentor\nOpenAIInstrumentor().instrument()", "llm.invoke(q)"),
-    ("possible", f"{INFERENCE}.langchain import LangChainInstrumentor\nLangChainInstrumentor().instrument()", ASK),
-    ("possible", f"{INFERENCE}.langchain import LangChainInstrumentor\nif x: LangChainInstrumentor().instrument()",
-     "llm.invoke(q)"),
-    ("possible", f"{INFERENCE}.langchain import LangChainInstrumentor\ndef setup(): LangChainInstrumentor().instrument()",
-     "llm.invoke(q)"),
-    ("certain", "from elsewhere import LangChainInstrumentor\nLangChainInstrumentor().instrument()", "llm.invoke(q)"),
+@pytest.mark.parametrize("rule, code", [
+    # Loops that depend on something other than what is written where the edge is added.
+    (8, "EXITS = ('other', END)\ng.add_conditional_edges('ask', lambda s: s['n'], EXITS)\n"),
+    (8, "g.add_conditional_edges('ask', lambda s: s['n'], {})\n"),
+    (8, "from routes import EXITS\ng.add_conditional_edges('ask', lambda s: s['n'], EXITS)\n"
+        "--- routes.py\nEXITS = ['other']\nmore = EXITS\nmore.append('ask')\n"),
+    (8, "def link(a, b): g.add_edge(a, b)\nlink('ask', 'other')\nconnect = link\nconnect('other', 'ask')\n"),
+    (8, "g.add_edge('ask', 'other')\n--- plugin.py\nfrom app import g as base\nbase.add_edge('other', 'ask')\n"),
+    (8, "from tools import TOOLS\ng.add_node('tools', ToolNode(TOOLS)).add_edge('ask', 'tools')\n"
+        "--- tools.py\nTOOLS = []\ndef register(tool): TOOLS.append(tool)\n"),
+    (8, "class Go:\n    BACK = Command(goto='ask')\ndef jump(s): return Go.BACK\ng.add_node('jump', jump)\n"),
+    (8, "from langgraph.types import *\ndef jump(s): return Command(goto='ask')\ng.add_node('jump', jump)\n"),
+    (8, "HANDLERS = {}\ndef jump(s):\n    run = HANDLERS.get(s['n'])\n    return run(s)\ng.add_node('jump', jump)\n"),
+    (8, "from inner import part\ndef sub(s):\n    part(s)\n    return {'n': 1}\ng.add_node('sub', sub)\n"
+        "--- inner.py\nfrom langgraph.types import Command\nLEAVE = Command(goto='ask', graph=Command.PARENT)\n"),
+    # Failures and missing records that leave a graph whose other nodes are safe.
+    (2, "g.add_conditional_edges('ask', lambda s: llm.invoke(s).content, ['other', END])\n"),
+    (4, "g.add_conditional_edges('ask', lambda s: llm.invoke(s).content, ['other', END])\n"),
+    (2, "def later(): return lambda: llm.invoke(q)\n"
+        "def lazy(s):\n    try: run = later()\n    except Exception: return {}\n    return {'a': run()}\ng.add_node('lazy', lazy)\n"),
+    (2, "def parts(): yield llm.invoke(q)\n"
+        "def lazy(s):\n    try: run = parts()\n    except Exception: return {}\n    return {'a': list(run)}\ng.add_node('lazy', lazy)\n"),
+    (2, "import anthropic\nclaude = anthropic.Anthropic()\n"
+        "def bad(s): return {'a': claude.messages.create(model='m')}\n"
+        "g.add_node('bad', bad)\n"),
+    (2, "from langgraph.errors import GraphRecursionError\n"
+        "def bad(s): return {'a': llm.invoke(s)}\ng.add_node('bad', bad)\ngraph = g.compile()\ntry: graph.invoke(q)\nexcept GraphRecursionError: print('too long')\n"),
+    (2, "def bad(s): return {'a': llm.invoke(s)}\nh = StateGraph(dict)\nh.add_node('bad', bad)\n"
+        "graph = g.compile() if q else h.compile()\n"),
+], ids=[
+    "path-map-is-a-tuple", "path-map-is-empty", "path-map-changed-through-an-alias", "edge-added-by-an-aliased-helper",
+    "edge-added-in-another-file", "tool-registry", "command-in-a-class", "command-from-a-star-import",
+    "handler-from-a-registry", "inner-graph-leads-out", "router-asks-ai", "router-asks-ai-unlogged", "lambda-run-later",
+    "generator-read-later", "unsupported-library", "only-the-step-limit-is-caught",
+    "may-be-another-graph",
 ])
-def test_tracing_switched_on_for_the_whole_app_counts_as_logging(tmp_path, expected, main, app):
-    (tmp_path / "main.py").write_text(f"import app\n{main}\napp.ask(1)\n", encoding="utf-8")
-    code = f"{SAFE}def ask(q): return {app}\n"
-    assert judge(tmp_path, 4, code) == expected
-    if expected == "ok":  # another program uses the same code without it
-        (tmp_path / "worker.py").write_text("import app\napp.ask(1)\n", encoding="utf-8")
-        assert judge(tmp_path, 4, code) == "possible"
+def test_a_graph_with_something_out_of_sight_keeps_its_finding(tmp_path, rule, code):
+    [found] = judge_graph(tmp_path, rule, code)
+    assert found.possible and "lead back" not in found.message and "app's own" not in found.message
+
+
+def test_a_loop_is_named_only_if_the_graph_has_it_when_compiled(tmp_path):
+    back = "g.add_edge('other', 'ask')\n"
+    [found] = judge_graph(tmp_path, 8, "g.add_node('other', other).add_edge('ask', 'other')\n" + back)
+    assert re.search(r"lead back .*\((ask -> other -> ask|other -> ask -> other)\)", found.message)
+    [found] = judge_graph(tmp_path, 8, "g.add_node('other', other).add_edge('ask', 'other')\n" + BUILD + back)
+    assert "lead back" not in found.message

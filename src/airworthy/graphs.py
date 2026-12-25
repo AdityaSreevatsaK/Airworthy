@@ -1,617 +1,490 @@
-"""Reads LangGraph graphs that are built by hand: whether one can loop, and what its nodes run.
+"""Reads LangGraph graphs that are built in plain sight, to clear findings that do not apply to them.
 
-A graph is judged only if everything that is done to it can be seen. If a node or an edge is out of
-sight, that is said, so that the rules can stay with "possible".
+A finding is cleared only if everything it depends on is written out where it can be read. Whatever is not
+recognised here keeps the finding, because a missed gap is worse than a false alarm.
 """
 
 from __future__ import annotations
 
 import ast
-import builtins
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from functools import cached_property
+from graphlib import CycleError, TopologicalSorter
 
-from .analysis import (
-    AICall, Binding, FUNCTIONS, Module, Project, SUPPORTED_PACKAGES, attr_name, is_none, keyword,
-)
-from .later import ASYNC_LAZY_STREAMS, ASYNC_METHODS, LAZY_STREAMS, When, start, when_called
-from .values import Values, Written
+from .analysis import AICall, Binding, FUNCTIONS, Module, Project, attr_name, keyword
+from .later import When, start
+from .values import Written
 
-_END, _START = "__end__", "__start__"
-_BUILDS = {
-    "add_node", "add_edge", "add_conditional_edges", "set_entry_point", "set_conditional_entry_point",
-    "set_finish_point",
+_END = "__end__"
+_NODE_OPTIONS = {"cache_policy", "defer", "metadata", "retry_policy"}  # those that run no code of the app as a node
+_DATA = (ast.Constant, ast.Dict, ast.DictComp, ast.JoinedStr)  # values that cannot be a Command or Send
+_TOOL = ("langchain.tools.tool", "langchain_core.tools.tool")
+_TRIES = (ast.Try, ast.TryStar)
+_DYNAMIC = ("eval", "exec", "globals", "locals", "vars")  # they can change a graph or function unseen
+# With these, a graph inside a node can choose what the outer graph does next.
+_LEAVES_INNER_GRAPH = ("PARENT", "ParentCommand", "__parent__", "langgraph_supervisor", "langgraph_swarm")
+
+# Calls that cannot ask an AI model.
+_BUILTINS = {
+    "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "isinstance", "len", "list", "max", "min",
+    "print", "range", "repr", "round", "set", "sorted", "str", "sum", "tuple", "zip",
 }
-_JUMPS = {"Command", "Send"}  # returned by a node or a path function, they can lead anywhere
-_HANDOFFS = {"langgraph_supervisor", "langgraph_swarm"}  # their tools return a Command
-_LISTS = (ast.List, ast.Tuple, ast.Set)
-_GROWS = {"append", "extend", "insert", "add", "remove", "pop", "clear"}
-_CALLABLE = (ast.Name, ast.Attribute, ast.Lambda, ast.Call)  # values that show what calling a variable runs
-_DATA = (ast.Dict, ast.Constant, ast.JoinedStr, ast.Compare)  # values that cannot be a Command or Send
-_MAX_NESTED = 6  # names and calls followed to work out one node name
-_MAX_PARTS = 1000  # functions and values looked at behind the nodes of one graph
+_METHODS = {
+    "append", "copy", "endswith", "extend", "format", "get", "items", "join", "keys", "lower", "replace", "split",
+    "splitlines", "startswith", "strip", "title", "upper", "values",
+}
+_LIBRARIES = ("datetime.", "json.", "langchain_core.messages.", "math.", "os.", "re.", "time.", "uuid.")
 
 
-@dataclass(frozen=True)
+@dataclass
 class Graph:
-    actions: tuple[tuple[Module, ast.expr], ...]  # what the nodes run
-    edges: dict[str, set[str]] | None  # None if a node may lead somewhere that cannot be seen
+    nodes: list[ast.expr] = field(default_factory=list)
+    routers: list[ast.expr] = field(default_factory=list)
+    edges: dict[str, list[str]] | None = field(default_factory=dict)  # None if one of them cannot be read
 
 
-@dataclass(frozen=True)
-class Inside:
-    """What the nodes of a graph do about the AI calls that they make."""
+@dataclass
+class _Inside:
+    """What the code behind a graph does about the AI calls that it makes."""
 
-    handled: bool  # no failure of an AI call leaves a node
-    logged: bool
-
-
-@dataclass(frozen=True)
-class _Use:
-    """A place in the code that names other code of the project, which it may run."""
-
-    node: ast.expr
-    module: Module
-    code: ast.AST
-
-
-def graphs_of(values: Values) -> "Graphs":
-    if values.graphs is None:
-        values.graphs = Graphs(values)
-    return values.graphs
+    asks: bool = False
+    seen: bool = True  # everything it calls is known
+    handled: bool = True  # no error of an AI call gets out, other than as one of those in `raised`
+    logged: bool = True
+    raised: set[ast.ClassDef] = field(default_factory=set)
 
 
 class Graphs:
     """One is shared by all the rules in a scan."""
 
-    def __init__(self, values: Values):
-        self.values = values
-        self.project: Project = values.project
+    def __init__(self, project: Project, is_log_call: Callable[[Module, ast.AST], bool]):
+        self.project = project
+        self._is_log_call = is_log_call
         self._read: dict[ast.Call, Graph | None] = {}
-        self._used: dict[ast.AST, tuple[list[_Use], bool]] = {}
-        self._runs: dict[ast.AST, list[AICall]] | None = None
-        self._insides: dict[ast.Call, Inside | None] = {}
-        self._compiled = {agent.origin for agent in self.project.agents if agent.api == "graph"}
-        # Every place that seems to ask an AI, including those that could not be followed.
-        self._asks: dict[ast.AST, AICall | None] = {u.node: None for u in self.project.unfollowed if 2 in u.rules}
-        self._asks |= {call.node: call for call in self.project.calls}
-        self._has_jumps = any(
-            _is_jump(origin) or origin == "langgraph.types"
-            for module in self.project.app_modules for origins in module.import_options.values() for origin in origins
-        )
+        self._insides: dict[ast.Call, _Inside | None] = {}
+        self._asks = {call.node: call for call in project.calls}
+        self._unfollowed = {use.node for use in project.unfollowed}
 
-    def read(self, module: Module, compiled: ast.Call) -> Graph | None:
-        """The graph behind `builder.compile()`, or None if other code may add to it."""
+    def loop(self, module: Module, compiled: ast.Call) -> list[str] | None:
+        """The way round if the edges lead back to a node, [] if the graph cannot loop, or None if that is unclear."""
+        graph = self._graph(module, compiled)
+        if graph is None or graph.edges is None:
+            return None
+        try:
+            TopologicalSorter(graph.edges).prepare()
+        except CycleError as error:
+            return error.args[1][::-1]  # the edges are given to it the other way round
+        if any(name in self._mentions for name in _LEAVES_INNER_GRAPH):
+            return None
+        return [] if all(self._stays(module, node) for node in graph.nodes) else None
+
+    def handles(self, run: AICall) -> bool:
+        """Whether no error of an AI call made in the graph gets past the place where the graph is run."""
+        inside = self._inside(run)
+        if inside is None or not inside.handled:
+            return False
+        return not inside.raised or _at_once(run) and inside.raised <= self._caught_around(run)
+
+    def logs(self, run: AICall) -> bool:
+        """Whether every AI call made in the graph is logged there."""
+        inside = self._inside(run)
+        return inside is not None and inside.logged
+
+    # -- how the graph is built ----------------------------------------------------------
+
+    def _graph(self, module: Module, compiled: ast.Call) -> Graph | None:
+        """The graph behind `builder.compile()`, or None if something may be done to it that cannot be read."""
         if compiled not in self._read:
-            assert isinstance(compiled.func, ast.Attribute)
-            builder = _Builder(self.project)
-            seen = builder.follow(module, compiled.func.value) and len(builder.made) == 1
-            self._read[compiled] = None  # the answer while it is being worked out, if a node uses the graph itself
-            self._read[compiled] = self._graph(builder.steps) if seen else None
+            steps = self._steps(module, compiled)
+            self._read[compiled] = self._built(module, steps) if steps is not None else None
         return self._read[compiled]
 
-    def runs_of(self, function: ast.AST) -> list[AICall]:
-        """The calls that run a graph in which this function is a node."""
-        if self._runs is None:
-            self._runs = {}
-            for call in self.project.calls:
-                target = call.target
-                if target.api != "graph" or target.origin is None or target.module is None:
-                    continue
-                graph = self.read(target.module, target.origin)
-                for action in graph.actions if graph is not None else ():
-                    for _, code in self._functions(*action) or ():
-                        self._runs.setdefault(code, []).append(call)
-        return self._runs.get(function, [])
+    def _steps(self, module: Module, compiled: ast.Call) -> list[tuple[ast.Call, dict[str, ast.expr]]] | None:
+        """The calls that build a graph, with the values of loop variables in each.
 
-    def inside(
-        self, module: Module, compiled: ast.Call, stops: Callable[[Module, ast.AST], bool],
-        logs: Callable[[Module, ast.AST], bool],
-    ) -> Inside | None:
-        """What the nodes do about their AI calls. None if some code is out of sight, or no AI call was found.
-
-        `stops` says whether an error raised at a place is dealt with in the same function, and `logs` whether
-        a function logs what it does.
+        The builder has to be a variable that is only used to add to the graph and to compile it, in the
+        function or file that makes it.
         """
-        if compiled not in self._insides:
-            graph = self.read(module, compiled)
-            self._insides[compiled] = self._follow_nodes(graph, stops, logs) if graph is not None else None
-        return self._insides[compiled]
-
-    def _follow_nodes(
-        self, graph: Graph, stops: Callable[[Module, ast.AST], bool], logs: Callable[[Module, ast.AST], bool],
-    ) -> Inside | None:
-        pending: list[tuple[Module, ast.AST, bool, bool]] = []
-        for action in graph.actions:
-            functions = self._functions(*action)
-            if functions is None:
-                return None
-            pending += [(home, code, False, False) for home, code in functions]
-        seen = set(pending)
-        found, handled, logged = False, True, True
-        while pending:
-            home, code, safe, recorded = pending.pop()
-            recorded = recorded or isinstance(code, FUNCTIONS) and logs(home, code)
-            for node in ast.walk(code):
-                if node in self._asks:
-                    found = True
-                    handled = handled and (safe or self._ask_is_handled(home, node, stops))
-                    logged = logged and recorded
-            uses, clear = self._uses(home, code)
-            if not clear or len(seen) > _MAX_PARTS:
-                return None
-            for use in uses:
-                when = when_called(use.module, use.code) if isinstance(use.code, FUNCTIONS) else None
-                call = home.parents.get(use.node)
-                direct = when is not None and isinstance(call, ast.Call) and call.func is use.node
-                part = use.module, use.code, safe or direct and _is_handled(home, call, when, stops), recorded
-                if part not in seen:
-                    seen.add(part)
-                    pending.append(part)
-        return Inside(handled, logged) if found else None
-
-    def _ask_is_handled(self, module: Module, node: ast.AST, stops: Callable[[Module, ast.AST], bool]) -> bool:
-        call = self._asks[node]
-        if call is not None:
-            return call.target.has_fallbacks or _is_handled(module, *start(call), stops)
-        if not isinstance(node, ast.Call):
-            return False  # handed to other code to run
-        name = attr_name(node)
-        when = When.PERHAPS_AWAITED
-        if name in LAZY_STREAMS | ASYNC_LAZY_STREAMS:
-            when = When.READ
-        elif name in ("invoke", "batch"):
-            when = When.NOW
-        elif name in ASYNC_METHODS:
-            when = When.AWAITED
-        return _is_handled(module, node, when, stops)
-
-    # -- nodes and edges --------------------------------------------------------------
-
-    def _graph(self, steps: dict[ast.Call, Module]) -> Graph | None:
-        actions: list[tuple[Module, ast.expr]] = []
-        edges: dict[str, set[str]] | None = {}
-        # In the order they are written, so that a loop is shown from where it starts.
-        in_order = sorted(steps.items(), key=lambda s: (s[1].rel, s[0].end_lineno or 0, s[0].end_col_offset or 0))
-        for call, module in in_order:
-            if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
-                return None
-            if attr_name(call) == "add_node":
-                action = keyword(call, "action") or next(iter(call.args[1:2] or call.args[:1]), keyword(call, "node"))
-                if action is None:
-                    return None
-                handler = keyword(call, "error_handler")
-                actions += [(module, a) for a in (action, handler) if a is not None and not is_none(a)]
-                continue
-            added = self._edges(module, call)
-            if added is None or edges is None:
-                edges = None
-                continue
-            for name in added[0]:
-                edges.setdefault(name, set()).update(added[1])
-        if edges is not None and any(self._may_jump(*action) for action in actions):
-            edges = None
-        return Graph(tuple(actions), edges)
-
-    def _edges(self, module: Module, call: ast.Call) -> tuple[list[str], list[str]] | None:
-        """The nodes that one call joins, or None if some cannot be read."""
-        method = attr_name(call)
-        given = list(call.args)
-        if method in ("set_entry_point", "set_finish_point"):
-            names = self._names(module, given[0] if given else keyword(call, "key"))
-            if names is None:
-                return None
-            return ([_START], names) if method == "set_entry_point" else (names, [_END])
-        if method == "add_edge":
-            starts = self._names(module, given[0] if given else keyword(call, "start_key"))
-            ends = self._names(module, given[1] if len(given) > 1 else keyword(call, "end_key"))
-            # With several names on both sides, as in `for a, b in zip(...)`, it is not clear which belong together.
-            if starts is None or ends is None or len(starts) > 1 and len(ends) > 1:
-                return None
-            return starts, ends
-        starts = [_START]
-        if method == "add_conditional_edges":
-            starts = self._names(module, given.pop(0) if given else keyword(call, "source"))
-        path = given[0] if given else keyword(call, "path")
-        mapped = given[1] if len(given) > 1 else keyword(call, "path_map")
-        if starts is None or path is None or len(given) > 2 or keyword(call, "then") is not None:
+        assert isinstance(compiled.func, ast.Attribute)
+        name = _chain(compiled.func.value)[0]
+        binding = module.binding(name)
+        if not isinstance(name, ast.Name) or binding is None or _is_dynamic(module):
             return None
-        ends = self._destinations(module, path, None if is_none(mapped) else mapped)
-        return (starts, ends) if ends is not None else None
+        scope, made = binding.scope, self._only_value(binding)
+        elsewhere = isinstance(scope, ast.Module) and self._mentions.get(name.id, set()) - {module}
+        if made is None or elsewhere or module in self._mentions.get("builder", ()):  # `graph.builder` leads to it too
+            return None
+        first, calls = _chain(made)
+        assigned = module.parents[made]
+        alone = isinstance(assigned, ast.AnnAssign) or isinstance(assigned, ast.Assign) and len(assigned.targets) == 1
+        if not alone or not isinstance(first, ast.Call) or not _is_from_langgraph(module, first.func, "StateGraph"):
+            return None
+        steps: list[tuple[ast.Call, dict[str, ast.expr]]] = [(call, {}) for call in calls]
+        for use in module.uses(None if isinstance(scope, ast.Module) else scope)[name.id]:
+            if module.binding(use) is not binding:
+                continue
+            calls = _calls_on(module, use)
+            if not calls or module.scope(use) is not scope:
+                return None
+            compiles = attr_name(calls[-1]) == "compile"
+            rounds = _rounds(module, calls[-1], scope)
+            if rounds is None and not (compiles and len(calls) == 1):
+                return None  # added under a condition, or in a way that is not plain
+            added = calls[:-1] if compiles else calls
+            if any(_position(call) > _position(compiled) for call in added):
+                return None  # it is changed after this
+            steps += [(call, values) for values in rounds or () for call in added]
+        return steps
 
-    def _destinations(self, module: Module, path: ast.expr, mapped: ast.expr | None) -> list[str] | None:
-        """Where a path function can lead. LangGraph keeps to the path map or a `Literal` return type, if there is one."""
-        if mapped is not None:  # a Send gets round it, and a map that is a tuple or set is not used
-            names = self._names(module, mapped) if not isinstance(mapped, (ast.Tuple, ast.Set)) else None
-            return None if names is None or self._may_jump(module, path) else names
-        if _is_tools_condition(module, path):
-            return ["tools", _END]
-        if isinstance(path, ast.Lambda):
-            return self._names(module, path.body)
-        found = self._function(module, path)
-        if found is None or found[1].decorator_list or self._may_jump(module, path):
+    def _built(self, module: Module, steps: list[tuple[ast.Call, dict[str, ast.expr]]]) -> Graph | None:
+        graph = Graph()
+        for call, values in steps:
+            method, given = attr_name(call), [_value(arg, values) for arg in call.args]
+            options = {option.arg for option in call.keywords}
+            if method == "add_node" and len(given) in (1, 2) and options <= _NODE_OPTIONS:
+                graph.nodes.append(given[-1])
+                continue
+            if method in ("set_entry_point", "set_finish_point"):
+                continue  # nothing leads back to the start, or on from the end
+            joined = None
+            if method == "add_edge" and len(given) == 2 and not options:
+                joined = _names(module, given[0], values), _names(module, given[1], values)
+            elif method == "add_conditional_edges" and len(given) in (2, 3) and options <= {"path_map"}:
+                path_map = given[2] if len(given) == 3 else keyword(call, "path_map")
+                joined = _names(module, given[0], values), self._destinations(module, given[1], path_map, values)
+                graph.routers.append(given[1])
+            else:
+                return None
+            if graph.edges is None or joined[0] is None or joined[1] is None:
+                graph.edges = None
+                continue
+            for name in joined[0]:
+                graph.edges.setdefault(name, []).extend(joined[1])
+        return graph
+
+    def _destinations(
+        self, module: Module, router: ast.expr, path_map: ast.expr | None, values: dict[str, ast.expr],
+    ) -> list[str] | None:
+        """Where a router can lead, or None if that is not written out."""
+        known = ["tools", _END] if _is_from_langgraph(module, router, "tools_condition") else None
+        found = self._plain(module, router)
+        if known is None and found is not None and found[0] is module:
+            options = [option for value in _returned(*found) for option in _options(value)]
+            names = [_names(module, option, {}) for option in options]
+            known = [name for each in names for name in each] if names and None not in names else None
+        if path_map is None:
+            return known
+        if known is None and (found is None or "Send" in self._mentions):
+            return None  # a Send gets round the path map
+        if isinstance(path_map, ast.Dict) and None not in path_map.keys:
+            path_map = ast.List(path_map.values)
+        # LangGraph ignores a path map that is empty, or a tuple or set.
+        return _names(module, path_map, values) or None if isinstance(path_map, ast.List) else None
+
+    def _stays(self, module: Module, node: ast.expr) -> bool:
+        """Whether a node leaves it to the edges where to go next, because all it returns is plain data."""
+        if isinstance(node, ast.Call) and _is_from_langgraph(module, node.func, "ToolNode"):
+            tools = node.args[0] if len(node.args) == 1 and not node.keywords else None
+            return isinstance(tools, ast.List) and all(
+                self._returns_data(self._plain(module, item, tool=True)) for item in tools.elts
+            )
+        return self._returns_data(self._plain(module, node))
+
+    def _returns_data(self, found: Written | None) -> bool:
+        if found is None:
+            return False
+        runs_agent = any(n in self._asks and self._asks[n].target.api in ("agent", "graph") for n in ast.walk(found[1]))
+        return not runs_agent and all(isinstance(value, _DATA) for value in _returned(*found))
+
+    def _plain(self, module: Module, expr: ast.expr, tool: bool = False) -> Written | None:
+        """The lambda or undecorated project function that an expression certainly stands for. A tool may have @tool."""
+        if isinstance(expr, ast.Lambda):
+            return module, expr
+        found = self.project.find_function(module, expr) if isinstance(expr, (ast.Name, ast.Attribute)) else None
+        if found is None:
             return None
         home, function = found
-        declared = function.returns
-        if isinstance(declared, ast.Subscript) and (home.qualname(declared.value) or "").endswith(".Literal"):
-            return self._names(home, declared.slice)
-        names: list[str] = []
-        for value in home.returned.get(function, ()):
-            more = self._names(home, value)
-            if more is None:
-                return None
-            names += more
-        return names or None
+        place = home.scope(function), function.name
+        replaced = any(place in names for names in (
+            home.bindings, home.sharers, home.class_defs, self.project.set_from_outside,
+        ))
+        plain = all(tool and home.qualname(d) in _TOOL for d in function.decorator_list)
+        return found if plain and not replaced and not _is_dynamic(home) and None not in _returned(*found) else None
 
-    def _names(self, module: Module, expr: ast.AST | None, depth: int = 0) -> list[str] | None:
-        """The node names that an expression can give, or None if they cannot all be read."""
-        if expr is None or depth > _MAX_NESTED:
-            return None
-        if isinstance(expr, ast.Constant):
-            return [expr.value] if isinstance(expr.value, str) else None
-        if isinstance(expr, _LISTS):
-            single = not any(isinstance(item, (*_LISTS, ast.Dict, ast.Starred)) for item in expr.elts)
-            return self._all_names(module, expr.elts, depth) if single else None
-        if isinstance(expr, ast.Dict):
-            return self._all_names(module, expr.values, depth) if None not in expr.keys else None
-        if isinstance(expr, ast.IfExp):
-            return self._all_names(module, [expr.body, expr.orelse], depth)
-        if isinstance(expr, ast.Call):
-            return self._names_from_call(module, expr, depth)
-        if not isinstance(expr, (ast.Name, ast.Attribute)):
-            return None
-        dotted = module.qualname(expr) or ""
-        if dotted.startswith("langgraph.") and dotted.endswith((".END", ".START")) and module.binding(expr) is None:
-            return [_END if dotted.endswith(".END") else _START]
-        if module.partly_hidden(expr):  # for name in ("search", "answer"): graph.add_edge(name, END)
-            items = module.looped_over(expr) if module.binding(expr) is None else []
-            return self._names(module, items[0], depth + 1) if len(items) == 1 else None
-        written = self.project.dictionary(module, expr)
-        if written is not None:
-            return self._names(*written, depth + 1)
-        found = self.values.written(module, expr)
-        if len(found) != 1 or found[0] is None or isinstance(found[0][1], ast.Dict):
-            return None
-        home, value = found[0]
-        name = expr.attr if isinstance(expr, ast.Attribute) else expr.id
-        if isinstance(value, (ast.List, ast.Set)) and (_is_changed(module, name) or _is_changed(home, name)):
-            return None
-        return self._names(home, value, depth + 1)
-
-    def _all_names(self, module: Module, items: list[ast.expr], depth: int) -> list[str] | None:
-        found = [self._names(module, item, depth + 1) for item in items]
-        return None if None in found else [name for names in found for name in names]
-
-    def _names_from_call(self, module: Module, call: ast.Call, depth: int) -> list[str] | None:
-        """Such as sorted(set(ROUTES.values()))."""
-        name = attr_name(call)
-        if isinstance(call.func, ast.Name):
-            plain = name in ("sorted", "set", "list", "tuple", "frozenset") and module.binding(call.func) is None
-            return self._names(module, call.args[0], depth + 1) if plain and len(call.args) == 1 else None
-        if name not in ("keys", "values") or call.args or call.keywords:
-            return None
-        written = self.project.dictionary(module, call.func.value)
-        if written is None:
-            return None
-        home, entries = written
-        return self._all_names(home, entries.values if name == "values" else entries.keys, depth)
-
-    # -- what the nodes run -------------------------------------------------------------
-
-    def _function(self, module: Module, expr: ast.AST) -> Written | None:
-        """The function that a name or `self.name` certainly stands for."""
-        method = module.method(expr)
-        if method is not None:
-            owner = module.owner(expr)
-            return (module, method) if module.binding(expr) is None and not self.project.has_subclasses(owner) else None
-        return self.project.find_function(module, expr) if isinstance(expr, (ast.Name, ast.Attribute)) else None
-
-    def _functions(self, module: Module, expr: ast.expr, depth: int = 0) -> list[Written] | None:
-        """The code that a node runs, or None if it is something else, such as a chain, or out of sight."""
-        if depth > _MAX_NESTED:
-            return None
-        if isinstance(expr, ast.Lambda):
-            return [(module, expr)]
-        found = self._function(module, expr)
-        if found is not None:
-            return [found]
-        options: list[Written | None] = []
-        if isinstance(expr, ast.IfExp):
-            options = [(module, expr.body), (module, expr.orelse)]
-        elif isinstance(expr, ast.Name) and module.binding(expr) is not None:
-            options = self.values.written(module, expr)
-        elif isinstance(expr, ast.Call):
-            if _is_tool_node(module, expr):
-                return [(module, expr)] if self._shows_tools(module, expr) else None
-            made = self._function(module, expr.func)
-            if module.qualname(expr.func) == "functools.partial" and expr.args:
-                options = [(module, expr.args[0])]
-            elif made is not None and not made[1].decorator_list:  # a function that makes the node
-                options = [(made[0], v) if v is not None else None for v in made[0].returned.get(made[1], ())]
-        code: list[Written] = []
-        for option in options:
-            more = self._functions(*option, depth + 1) if option is not None else None
-            if more is None:
-                return None
-            code += more
-        return code or None
-
-    def _shows_tools(self, module: Module, node: ast.Call) -> bool:
-        """Whether all the tools of a ToolNode can be seen. They can ask an AI, or return a Command."""
-        given = node.args[0] if node.args else keyword(node, "tools")
-        for found in self.values.written(module, given) if given is not None else [None]:
-            if found is None or not isinstance(found[1], (ast.List, ast.Tuple)):
-                return False
-            if not all(self._is_plain(found[0], tool, depth=1) for tool in found[1].elts):
-                return False
-        name = getattr(given, "id", getattr(given, "attr", ""))
-        return not (name and _is_changed(module, name))
-
-    def _may_jump(self, module: Module, expr: ast.expr) -> bool:
-        """Whether a node or path function may choose the next node itself, with a Command or Send."""
-        if all(_returns_data(*code) for code in self._functions(module, expr) or [(module, expr)]):
-            return False
-        if not self._is_plain(module, expr):
-            return True
-        pending: list[Written] = [(module, expr)]
-        seen = {expr}
-        while pending:
-            home, code = pending.pop()
-            for node in ast.walk(code):
-                if isinstance(node, (ast.Name, ast.Attribute)) and any(map(_is_jump, home.origins(node))):
-                    return True
-                if node in self._compiled:  # a graph inside this one, whose nodes can also lead out of it
-                    graph = self.read(home, node)
-                    if graph is None:
-                        return True
-                    pending += [action for action in graph.actions if action[1] not in seen]
-                    seen.update(code for _, code in graph.actions)
-            uses, clear = self._uses(home, code)
-            if not clear and self._has_jumps or len(seen) > _MAX_PARTS:
-                return True
-            for use in uses:
-                if use.code not in seen:
-                    seen.add(use.code)
-                    pending.append((use.module, use.code))
-        return False
-
-    def _is_plain(self, module: Module, expr: ast.expr, depth: int = 0) -> bool:
-        """Whether a node is code of the project or something from LangChain, rather than something out of sight."""
-        if self._functions(module, expr) is not None:
-            return True
-        if depth > _MAX_NESTED or isinstance(expr, ast.Call) and _is_tool_node(module, expr):
-            return False
-        if isinstance(expr, ast.BinOp):
-            return self._is_plain(module, expr.left, depth + 1) and self._is_plain(module, expr.right, depth + 1)
-        if isinstance(expr, ast.Name) and module.binding(expr) is not None:
-            found = self.values.written(module, expr)
-            return bool(found) and all(f is not None and self._is_plain(*f, depth + 1) for f in found)
-        func = expr.func if isinstance(expr, ast.Call) else expr
-        if not isinstance(func, (ast.Name, ast.Attribute)):
-            return False
-        origins = module.origins(func)
-        if origins and module.binding(func) is None:
-            return all(origin.startswith(("langchain", "langgraph")) and not _is_jump(origin) for origin in origins)
-        if isinstance(expr, ast.Call) and self._function(module, func) is not None:
-            home, function = self._function(module, func)
-            returned = home.returned.get(function, [])
-            return bool(returned) and all(v is not None and self._is_plain(home, v, depth + 1) for v in returned)
-        return isinstance(expr, ast.Call) and isinstance(func, ast.Attribute) and self._is_plain(
-            module, func.value, depth + 1  # such as builder.compile() or llm.bind_tools(tools)
-        )
-
-    def _uses(self, module: Module, code: ast.AST) -> tuple[list[_Use], bool]:
-        """Other code of the project that some code may run, and whether everything it calls can be seen.
-
-        This goes by name wherever an object cannot be traced, so it finds too much rather than too little.
-        """
-        if code not in self._used:
-            found: list[_Use] = []
-            clear = True
-            for node in ast.walk(code):
-                if isinstance(node, ast.Call) and node not in self._asks:
-                    clear = clear and isinstance(node.func, (ast.Name, ast.Attribute, ast.Lambda))
-                if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
-                    continue
-                parent = module.parents[node]
-                call = parent if isinstance(parent, ast.Call) and parent.func is node else None
-                if call is not None and call in self._asks:
-                    continue
-                places, seen = self._behind(module, node, call)
-                clear = clear and (seen or call is None)
-                found += [_Use(node, *place) for place in places if place[1] is not code]
-            self._used[code] = found, clear
-        return self._used[code]
-
-    def _behind(self, module: Module, expr: ast.expr, call: ast.Call | None) -> tuple[list[Written], bool]:
-        """The code that a name may stand for, and whether that is all it can be."""
-        project = self.project
-        root = expr
-        while isinstance(root, ast.Attribute):
-            root = root.value
-        imported = isinstance(root, ast.Name) and module.binding(root) is None and bool(module.origins(root))
-        if isinstance(expr, ast.Attribute) and not imported:
-            places = self.values.methods_behind(module, expr)
-            if module.owner(expr) is None:
-                return places, True  # a method of some other object, such as `state.get`
-            values, seen = self._values_behind(module, expr)
-            return places + values, seen and bool(places or values)
-        if module.binding(expr) is not None or module.partly_hidden(expr):
-            return self._values_behind(module, expr)
-        function = project.find_function(module, expr)
-        if function is not None:
-            return [function], True
-        owner = project.find_class(module, expr)
-        if owner is not None:  # making an object, or using it with `with` or as a function
-            return [
-                (project.classes[each], n) for each in self.values.bases(owner) for n in each.body
-                if isinstance(n, FUNCTIONS) and n.name.startswith("__")
-            ], True
-        if imported:
-            values, _ = self._values_behind(module, expr)
-            own = [o for o in module.origins(expr) if o.partition(".")[0] not in SUPPORTED_PACKAGES]
-            return values, bool(values) or not any(map(project.starts_here, own))
-        assert isinstance(expr, ast.Name)
-        if expr.id == "getattr" and call is not None and len(call.args) > 1:
-            name = call.args[1]
-            if isinstance(name, ast.Constant) and isinstance(name.value, str):
-                return [(m, f) for m, f in project.functions.get(name.value, ())], True
-        return [], hasattr(builtins, expr.id) and expr.id not in ("getattr", "eval", "exec", "globals", "locals")
-
-    def _values_behind(self, module: Module, expr: ast.expr) -> tuple[list[Written], bool]:
-        """What a variable is given, and whether that shows everything that calling it can run."""
-        places: list[Written] = []
-        seen = not module.partly_hidden(expr)
-        for binding in self.project.bindings_behind(module, expr):
-            home = binding.module
-            for value in binding.values:
-                if isinstance(value, ast.arg) or isinstance(home.parents.get(value), ast.arg):  # a parameter
-                    passed = self.values.written(module, expr)
-                    places += [p for p in passed if p is not None and not isinstance(p[1], ast.arg)]
-                    seen = seen and bool(passed) and all(p is not None and isinstance(p[1], _CALLABLE) for p in passed)
-                elif value not in home.annotations and not is_none(value):
-                    places.append((home, value))
-                    seen = seen and isinstance(value, _CALLABLE)
-        return places, seen
-
-
-class _Builder:
-    """Finds everything that is done to a StateGraph before, or after, it is compiled."""
-
-    def __init__(self, project: Project):
-        self.project = project
-        self.steps: dict[ast.Call, Module] = {}
-        self.made: set[ast.Call] = set()
-        self._seen: set[Binding | ast.AST] = set()
-
-    def follow(self, module: Module, expr: ast.AST) -> bool:
-        """Whether every use of the graph behind an expression can be seen. Notes the calls that build it."""
-        while isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr in _BUILDS:
-            self.steps[expr] = module
-            expr = expr.func.value
-        if isinstance(expr, ast.Call):
-            dotted = module.qualname(expr.func) or ""
-            if dotted.startswith("langgraph.") and dotted.endswith(".StateGraph"):
-                self.made.add(expr)
-                return True
-            method = module.method(expr.func)
-            if method is not None and self.project.has_subclasses(module.owner(expr.func)):
-                return False
-            found = (module, method) if method is not None else self.project.find_function(module, expr.func)
-            if found is None or found[1].decorator_list:
-                return False
-            if found[1] in self._seen:
-                return True
-            self._seen.add(found[1])
-            returned = found[0].returned.get(found[1], [])
-            return len(returned) == 1 and returned[0] is not None and self.follow(found[0], returned[0])
-        behind = self.project.bindings_behind(module, expr) if isinstance(expr, (ast.Name, ast.Attribute)) else []
-        return len(behind) == 1 and self._named(behind[0])
-
-    def _named(self, binding: Binding) -> bool:
-        if binding in self._seen:
-            return True
-        self._seen.add(binding)
-        home, place = binding.module, (binding.scope, binding.name)
-        if (
-            isinstance(binding.scope, ast.ClassDef) or place in home.opaque or place in home.shared
-            or place in home.sharers or place in self.project.set_from_outside
-        ):
-            return False
-        values = [v for v in binding.values if v not in home.annotations or isinstance(home.parents[v], ast.arg)]
-        return (
-            bool(values) and all(self.follow(home, value) for value in values)
-            and all(self._builds(module, use, binding) for module, use in self._uses(binding))
-        )
-
-    def _uses(self, binding: Binding) -> list[tuple[Module, ast.expr]]:
-        home = binding.module
-        found: list[tuple[Module, ast.expr]] = [
-            (home, n) for n in home.uses(None).get(binding.name, ()) if home.binding(n) is binding
-        ]
-        if isinstance(binding.scope, ast.Module):
-            for module in self.project.app_modules:
-                if module is not home:
-                    found += [
-                        (module, n) for n in module.nodes
-                        if isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, ast.Load)
-                        and any(o.rpartition(".")[2] == binding.name for o in module.origins(n))
-                        and binding in self.project.bindings_behind(module, n)
-                    ]
+    @cached_property
+    def _mentions(self) -> dict[str, set[Module]]:
+        """The names that each file imports, reads from an object or has as text, and the files."""
+        found: dict[str, set[Module]] = {}
+        for module in self.project.modules:
+            names = {origin for origins in module.import_options.values() for origin in origins}
+            names = {name.rpartition(".")[2] for name in names} | {name.partition(".")[0] for name in names}
+            for node in module.nodes:
+                if isinstance(node, ast.Attribute):
+                    names.add(node.attr)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    names.add(node.value)
+                elif isinstance(node, ast.Name) and "*" in module.import_options:
+                    names.add(node.id)
+            for name in names:
+                found.setdefault(name, set()).add(module)
         return found
 
-    def _builds(self, module: Module, use: ast.expr, binding: Binding) -> bool:
-        """Whether one use of the graph only adds to it in a way that is understood, compiles it or returns it."""
-        node, parent = use, module.parents[use]
-        while isinstance(parent, ast.Attribute):
-            call = module.parents[parent]
-            if not isinstance(call, ast.Call) or call.func is not parent:
-                return False
-            if parent.attr == "compile":
-                return True
-            if parent.attr not in _BUILDS:
-                return False
-            self.steps[call] = module
-            node, parent = call, module.parents[call]
-        if isinstance(parent, ast.Assign) and len(parent.targets) == 1:
-            named = module.binding(parent.targets[0]) if isinstance(parent.targets[0], ast.Name) else None
-            return named is not None and self._named(named)
-        if isinstance(parent, ast.Return):  # made anew each time, unless it is kept outside the function
-            return binding.scope is module.function(use)
-        return isinstance(parent, ast.Expr)
+    # -- what its nodes do about AI calls ------------------------------------------------
 
+    def _inside(self, run: AICall) -> _Inside | None:
+        """What the nodes and routers do about their AI calls, or None if some of it is out of sight."""
+        target = run.target
+        known = target.api == "graph" and target.origin is not None and target.module is not None
+        if not known or not self._runs_only(run, target.origin):
+            return None
+        if target.origin not in self._insides:
+            graph = self._graph(target.module, target.origin)
+            inside = self._follow(target.module, graph) if graph is not None else None
+            self._insides[target.origin] = inside if inside is not None and inside.seen and inside.asks else None
+        return self._insides[target.origin]
 
-def loop_in(edges: dict[str, set[str]]) -> list[str]:
-    """A shortest way round from a node back to itself, or nothing if there is none."""
-    shortest: list[str] = []
-    for first in edges:
-        paths, reached = [[first]], {first}
-        while paths and (not shortest or len(paths[0]) + 1 < len(shortest)):
-            path = paths.pop(0)
-            following = edges.get(path[-1], set())
-            if first in following:
-                shortest = [*path, first]
+    def _runs_only(self, run: AICall, compiled: ast.Call) -> bool:
+        """Whether a run is certainly of this graph alone: `builder.compile().invoke()`, or a variable for just that."""
+        graph = run.func.value if isinstance(run.func, ast.Attribute) else None
+        if not isinstance(graph, ast.Name):
+            return graph is compiled
+        behind = self.project.bindings_behind(run.module, graph)
+        return len(behind) == 1 and not run.module.partly_hidden(graph) and self._only_value(behind[0]) is compiled
+
+    def _only_value(self, binding: Binding) -> ast.AST | None:
+        """The one value that a variable of a function or file is ever given, if that is certain."""
+        home, place = binding.module, (binding.scope, binding.name)
+        values = [value for value in binding.values if value not in home.annotations]
+        changed = place in home.opaque or place in home.shared or place in home.sharers
+        certain = len(values) == 1 and not changed and place not in self.project.set_from_outside
+        return values[0] if certain and not isinstance(binding.scope, ast.ClassDef) else None
+
+    def _follow(self, module: Module, graph: Graph) -> _Inside:
+        """Looks through the nodes, the routers and the project functions that they call."""
+        parts = [p for p in graph.nodes + graph.routers if not _is_from_langgraph(module, p, "tools_condition")]
+        inside = _Inside()
+        # With each function, whether the code that runs it catches its errors, and whether that logs.
+        pending = [(self._plain(module, part), False, False) for part in parts]
+        followed = set(pending)
+        while pending and inside.seen:
+            found, safe, logged = pending.pop()
+            if found is None:
+                inside.seen = False
                 break
-            for name in sorted(following - reached):
-                reached.add(name)
-                paths.append([*path, name])
-    return shortest
+            called = set(self._look_into(*found, inside, safe, logged)) - followed
+            followed |= called
+            pending += called
+        return inside
+
+    def _look_into(
+        self, module: Module, code: ast.AST, inside: _Inside, safe: bool, logged: bool,
+    ) -> Iterator[tuple[Written | None, bool, bool]]:
+        """Notes what some code does itself, and gives the functions that it calls."""
+        logged = logged or any(self._is_log_call(module, n) and _always(module, n, code) for n in ast.walk(code))
+        for node in ast.walk(code):
+            caught = safe or _is_caught(module, node, code)
+            if isinstance(node, ast.Raise) and not caught:
+                error = self._error(module, node.exc)
+                inside.raised |= {error} - {None}
+                inside.handled = inside.handled and error is not None
+            elif isinstance(node, ast.Await) and not isinstance(node.value, ast.Call) or node in self._unfollowed:
+                inside.seen = False
+            elif isinstance(node, (ast.Name, ast.Attribute)) and self._may_run_later(module, node):
+                inside.seen = False
+            elif isinstance(node, ast.Call) and not self._is_harmless(module, node):
+                if not _is_direct(module, node, code):
+                    inside.seen = False
+                elif node in self._asks:
+                    ask = self._asks[node]
+                    inside.asks = True
+                    inside.handled = inside.handled and caught and _at_once(ask)
+                    inside.logged = inside.logged and (logged or ask.wrapper == "logged")
+                else:
+                    helper = self._plain(module, node.func)
+                    waits = isinstance(module.parents[node], ast.Await)
+                    if helper is not None and isinstance(helper[1], ast.AsyncFunctionDef) and not waits:
+                        helper = None
+                    yield helper, caught, logged
+
+    def _may_run_later(self, module: Module, name: ast.Name | ast.Attribute) -> bool:
+        """Whether a name is used here for a function that is not called, or for work that was started elsewhere."""
+        parent = module.parents[name]
+        if isinstance(parent, ast.Attribute) or isinstance(parent, ast.Call) and parent.func is name:
+            return False
+        if isinstance(name, ast.Attribute):
+            return name.attr in self.project.functions
+        if name.id in self.project.functions and self.project.find_function(module, name) is not None:
+            return True
+        return any(
+            isinstance(part, ast.GeneratorExp)
+            or isinstance(part, ast.Call) and not self._is_harmless(binding.module, part)
+            for binding in self.project.bindings_behind(module, name) if binding.scope is not module.scope(name)
+            for value in binding.values for part in ast.walk(value)
+        )
+
+    def _is_harmless(self, module: Module, call: ast.Call) -> bool:
+        """Whether a call plainly has nothing to do with AI, such as logging or handling text."""
+        func, origins = call.func, module.origins(call.func)
+        if self._is_log_call(module, call) or isinstance(module.parents[call], ast.Raise) and self._error(module, call):
+            return True
+        if isinstance(func, ast.Name) and not origins:
+            return func.id in _BUILTINS and module.binding(func) is None and not module.definitions(func)
+        if origins:
+            return all(origin.startswith(_LIBRARIES) for origin in origins)
+        return isinstance(func, ast.Attribute) and func.attr in _METHODS and func.attr not in self.project.functions
+
+    def _error(self, module: Module, expr: ast.expr | None) -> ast.ClassDef | None:
+        """The error class of the project that is named here."""
+        found = self.project.find_class(module, expr.func if isinstance(expr, ast.Call) else expr) if expr else None
+        return found[1] if found is not None else None
+
+    def _caught_around(self, run: AICall) -> set[ast.ClassDef | None]:
+        """The project's own errors that are caught where a graph is run, in the same function."""
+        found: set[ast.ClassDef | None] = set()
+        for block in _blocks_around(run.module, run.node, run.module.function(run.node)):
+            if not any(isinstance(n, ast.Raise) for handler in block.handlers for n in ast.walk(handler)):
+                for handler in block.handlers:
+                    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+                    found |= {self._error(run.module, kind) for kind in types}
+        return found
 
 
-def _is_handled(module: Module, call: ast.AST, when: When, stops: Callable[[Module, ast.AST], bool]) -> bool:
-    """Whether the failure of a call is dealt with in its own function, where it is made or awaited."""
-    if when in (When.AWAITED, When.PERHAPS_AWAITED):
-        call = module.parents[call]
-    return when is not When.READ and (when is When.NOW or isinstance(call, ast.Await)) and stops(module, call)
+def _chain(expr: ast.expr) -> tuple[ast.expr, list[ast.Call]]:
+    """What a chain such as `g.add_node(...).add_edge(...)` starts from, and its calls, the first one first."""
+    calls: list[ast.Call] = []
+    while (
+        isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr.startswith(("add_", "set_"))
+    ):
+        calls.insert(0, expr)
+        expr = expr.func.value
+    return expr, calls
 
 
-def _returns_data(module: Module, code: ast.AST) -> bool:
-    """Whether a function plainly returns a dictionary, a text or nothing, whatever else it does."""
-    if isinstance(code, ast.Lambda):
-        return isinstance(code.body, _DATA)
-    if not isinstance(code, FUNCTIONS) or code.decorator_list:
-        return False
-    return all(isinstance(value, _DATA) for value in module.returned.get(code, ()))
+def _calls_on(module: Module, use: ast.expr) -> list[ast.Call]:
+    """The calls in a chain that starts from a name, up to `compile()`."""
+    calls: list[ast.Call] = []
+    node = use
+    while isinstance(module.parents[node], ast.Attribute):
+        call = module.parents[module.parents[node]]
+        if not isinstance(call, ast.Call) or call.func is not module.parents[node]:
+            return []
+        calls.append(call)
+        node = call
+        if attr_name(call) == "compile":
+            break
+    return calls
 
 
-def _is_jump(origin: str) -> bool:
-    package, name = origin.partition(".")[0], origin.rpartition(".")[2]
-    return package == "langgraph" and name in _JUMPS or package in _HANDOFFS
+def _rounds(module: Module, call: ast.Call, scope: ast.AST) -> list[dict[str, ast.expr]] | None:
+    """The values of the loop variables each time a statement runs, or None if it is not certain to run."""
+    statement = module.parents[call]
+    if not isinstance(statement, (ast.Assign, ast.Expr, ast.Return)):
+        return None
+    loop = module.parents[statement]
+    if loop is scope:
+        return [{}]
+    if (
+        not isinstance(loop, ast.For) or module.parents[loop] is not scope or loop.orelse
+        or not isinstance(loop.iter, (ast.List, ast.Tuple)) or not all(isinstance(s, ast.Expr) for s in loop.body)
+    ):
+        return None
+    rounds = []
+    for item in loop.iter.elts:
+        targets, items = [loop.target], [item]
+        if isinstance(loop.target, ast.Tuple) and isinstance(item, (ast.List, ast.Tuple)):
+            targets, items = loop.target.elts, item.elts
+        if len(targets) != len(items) or not all(isinstance(target, ast.Name) for target in targets):
+            return None
+        rounds.append({target.id: value for target, value in zip(targets, items)})
+    return rounds
 
 
-def _is_tools_condition(module: Module, path: ast.expr) -> bool:
-    dotted = module.qualname(path) or ""
-    return dotted.startswith("langgraph.prebuilt.") and dotted.endswith(".tools_condition")
+def _value(expr: ast.expr, values: dict[str, ast.expr]) -> ast.expr:
+    return values.get(expr.id, expr) if isinstance(expr, ast.Name) else expr
 
 
-def _is_tool_node(module: Module, call: ast.Call) -> bool:
-    dotted = module.qualname(call.func) or ""
-    return dotted.startswith("langgraph.prebuilt.") and dotted.endswith(".ToolNode")
+def _names(module: Module, expr: ast.expr, values: dict[str, ast.expr]) -> list[str] | None:
+    """The node names that are written out in an expression, or None if there is anything else in it."""
+    expr = _value(expr, values)
+    if isinstance(expr, ast.List):
+        found = [_names(module, item, values) for item in expr.elts]
+        return None if None in found else [name for names in found for name in names]
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [expr.value]
+    return next(([text] for name, text in (("END", _END), ("START", "__start__"))
+                 if _is_from_langgraph(module, expr, name)), None)
 
 
-def _is_changed(module: Module, name: str) -> bool:
-    """Whether a list with this name seems to be changed after it is made."""
-    return name in module.refilled or any(
-        isinstance(n, ast.Attribute) and n.attr in _GROWS
-        and name == getattr(n.value, "id", getattr(n.value, "attr", "")) for n in module.nodes
+def _options(expr: ast.expr) -> list[ast.expr]:
+    """What `a if x else b if y else c` can give."""
+    options = [expr]
+    while conditional := next((option for option in options if isinstance(option, ast.IfExp)), None):
+        options.remove(conditional)
+        options += [conditional.body, conditional.orelse]
+    return options
+
+
+def _returned(module: Module, code: ast.AST) -> list[ast.expr | None]:
+    return [code.body] if isinstance(code, ast.Lambda) else module.returned.get(code, [])
+
+
+def _is_from_langgraph(module: Module, expr: ast.expr, name: str) -> bool:
+    origins = module.origins(expr)
+    return bool(origins) and module.binding(expr) is None and not module.partly_hidden(expr) and all(
+        origin.startswith("langgraph.") and origin.endswith("." + name) for origin in origins
+    )
+
+
+def _is_dynamic(module: Module) -> bool:
+    """Whether names in a file may stand for something other than what it shows."""
+    return "*" in module.import_options or any(name in module.uses(None) for name in _DYNAMIC)
+
+
+def _position(node: ast.expr) -> tuple[int, int]:
+    return node.end_lineno or 0, node.end_col_offset or 0
+
+
+def _at_once(call: AICall) -> bool:
+    """Whether an AI call has failed or finished by the time the next statement runs."""
+    node, when = start(call)
+    waited = isinstance(call.module.parents[node], ast.Await)
+    return not call.streaming and (when is When.NOW or waited and when in (When.AWAITED, When.PERHAPS_AWAITED))
+
+
+def _is_direct(module: Module, node: ast.AST, code: ast.AST) -> bool:
+    """Whether a node runs as part of some code, and not in a function, lambda or generator inside it."""
+    around = next(n for n in module.ancestors(node) if n is code or isinstance(
+        n, (*FUNCTIONS, ast.Lambda, ast.GeneratorExp, ast.ClassDef, ast.arguments)
+    ))
+    return around is code
+
+
+def _always(module: Module, node: ast.AST, code: ast.AST) -> bool:
+    """Whether a statement runs each time some code gets to the end, unless that returns early."""
+    for parent in module.ancestors(node):
+        if parent is code:
+            return True
+        if not isinstance(parent, (ast.Expr, ast.With, ast.AsyncWith, *_TRIES)):
+            return False
+    return False
+
+
+def _blocks_around(module: Module, node: ast.AST, code: ast.AST | None) -> Iterator[ast.Try]:
+    """The `try` blocks in some code whose errors include those of a node."""
+    child = node
+    for parent in module.ancestors(node):
+        if parent is code:
+            return
+        if isinstance(parent, ast.Try) and child in parent.body:
+            yield parent
+        child = parent
+
+
+def _is_caught(module: Module, node: ast.AST, code: ast.AST) -> bool:
+    """Whether any error raised by a node is caught in the same code. Errors raised in handlers are separate."""
+    return any(
+        handler.type is None or isinstance(handler.type, ast.Name) and handler.type.id in ("Exception", "BaseException")
+        for block in _blocks_around(module, node, code) for handler in block.handlers
     )
