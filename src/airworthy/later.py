@@ -71,6 +71,7 @@ class Step:
     places: tuple[Place, ...] = ()
     unknown: bool = False  # it also goes somewhere that cannot be followed
     onward: tuple[Onward, ...] = ()
+    leaves: ast.AST | None = None  # the function that returns it, if its callers cannot be seen
 
 
 _LIMIT_NAMES = ("timeout", "delay", "when", "deadline")
@@ -176,7 +177,7 @@ def _returned(values: Values, module: Module, node: ast.Return, place: Place, op
     function = module.function(node)
     calls = values.calls_of(function) if function is not None else None
     if calls is None or not calls.known:
-        return Step(unknown=not optional)
+        return Step(unknown=not optional, leaves=function)
     return Step(
         unknown=bool(calls.possible) and not optional,
         onward=(Onward(module, function, optional=optional, limited=place.limited),),
@@ -298,8 +299,9 @@ def _await_step(values: Values, place: Place, optional: bool = False) -> Step:
             before = _given_again(module, target, parent) if target is targets[0] else 0
             return _kept_in(module, target, limited, before)
         elif isinstance(parent, ast.Return):
-            if isinstance(module.function(parent), ast.AsyncFunctionDef):
-                return _OUT_OF_SIGHT  # a coroutine that gives back another one
+            function = module.function(parent)
+            if isinstance(function, ast.AsyncFunctionDef):
+                return Step(unknown=True, leaves=function)  # a coroutine that gives back another one
             return _returned(values, module, parent, place, optional)
         elif isinstance(parent, ast.Attribute):
             outer = module.parents[parent]
