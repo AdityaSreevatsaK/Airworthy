@@ -3,7 +3,7 @@
 Last updated 25 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app). All 480 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
+the tidy app). All 501 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
 set described below.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -73,6 +73,8 @@ AI calls:
   Older methods, such as `predict`, are not listed on these models.
 - A LangChain model class from a package that Airworthy does not know, or `init_chat_model` with
   another provider's model, is listed as "could not be traced" even if it is created in plain sight.
+- If one variable holds a supported model and later another provider's, every call made on it is
+  listed as using an unsupported class, including those before the change.
 
 Rules:
 
@@ -81,7 +83,8 @@ Rules:
 - **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
   "possible" even if their errors are handled. Context managers from other packages are assumed not
   to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
-  arguments, retries, or runs the function only under a condition.
+  arguments, retries, or runs the function only under a condition. So do calls inside a lambda or
+  generator expression in any decorated function, even one that is used up before the function ends.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
   `logger.warn(...)` does not count.
 - **Secrets (5):**
@@ -115,8 +118,11 @@ unknown.
 
 ## Not checked
 
+CI runs the test suite on Ubuntu and Windows with Python 3.11 and 3.12. It does not run the
+acceptance set. These have not been checked:
+
 - Real AI calls.
-- macOS, Linux, and Python versions other than 3.12.
+- macOS, and Python versions other than 3.11 and 3.12.
 - The HTML report's appearance in a browser.
 - Real symbolic links. Windows junctions were checked.
 - The `langchain-classic` package, including `AgentExecutor`'s default step limit.

@@ -312,6 +312,15 @@ def test_a_model_of_another_provider_is_named_if_it_is_certain_to_be_one(check, 
     assert not [f for f in result.findings if f.rule_id in (1, 3)]
 
 
+@pytest.mark.parametrize("use", ["(prompt | llm).invoke(q)", "create_agent(llm, tools=[]).invoke(q)"])
+def test_a_model_of_another_provider_is_named_beside_a_supported_one(check, use):
+    options = "ChatOllama(model='m') if local else ChatOpenAI(timeout=5, max_tokens=5)"
+    imports = "from langchain.agents import create_agent\nfrom langchain_ollama import ChatOllama\n"
+    result = check(f"{imports}from langchain_openai import ChatOpenAI\nllm = {options}\n{use}\n")
+    assert [u.rule_id for u in result.unchecked] == [1, 3]
+    assert all("ChatOllama is not a supported" in u.reason for u in result.unchecked)
+
+
 def test_tools_are_not_listed_as_ai_calls(check):
     result = check(MODEL + '''
 from langchain_tavily import TavilySearch
