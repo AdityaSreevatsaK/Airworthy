@@ -113,8 +113,11 @@ unknown.
 
 ## Not checked
 
+CI runs the test suite on Ubuntu and Windows with Python 3.11 and 3.12. It does not run the
+acceptance set. These have not been checked:
+
 - Real AI calls.
-- macOS, Linux, and Python versions other than 3.12.
+- macOS, and Python versions other than 3.11 and 3.12.
 - The HTML report's appearance in a browser.
 - Real symbolic links. Windows junctions were checked.
 - The `langchain-classic` package, including `AgentExecutor`'s default step limit.
