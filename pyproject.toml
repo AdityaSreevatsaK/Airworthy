@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airworthy"
+version = "0.1.0"
+description = "Checks Python GenAI apps for missing production safeguards, grades them and proposes fixes."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["libcst>=1.4"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "openai",
+    "groq",
+    "langchain",
+    "langchain-openai",
+    "langchain-groq",
+    "langgraph",
+]
+
+[project.scripts]
+airworthy = "airworthy.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+airworthy = ["templates/*.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

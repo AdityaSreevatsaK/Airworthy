@@ -1,0 +1,1317 @@
+"""Rules about individual AI calls: timeouts, failures, token limits, logging, step limits.
+
+Library behaviour quoted in the messages was checked in the installed packages;
+see docs/library-defaults.md for versions and method.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import re
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from enum import Enum
+from weakref import WeakKeyDictionary
+
+from .analysis import (
+    AICall, Also, Binding, FUNCTIONS, RUN_METHODS, SDK_TOKEN_OPTIONS, SERVER_OPTIONS, Module, Project, State, Target,
+    attr_name, dict_value, is_none, keyword, method_of, setting,
+)
+from .deadlines import Deadlines
+from .findings import Edit, Finding, Unchecked
+from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
+from .loops import Ends, Loop, is_endless, loop_ends, loop_test
+from .values import MISSING, Option, Values
+
+TIMEOUT = ("timeout", "request_timeout")
+CHAT_TOKENS = ("max_tokens", "max_completion_tokens")
+
+TIMEOUT_SECONDS = {"groq": 30.0}
+DEFAULT_TIMEOUT_SECONDS = 60.0
+TOKENS_STANDARD, TOKENS_UNKNOWN, TOKENS_REASONING = 2048, 4096, 8192
+_REASONING = re.compile(r"(^|[/:])(o\d|gpt-5|gpt-oss|deepseek-r|qwen3|qwq)", re.IGNORECASE)
+_PLAIN_CHAT = re.compile(r"(^|[/:])(gpt-3|gpt-4|llama|gemma|mixtral|mistral)", re.IGNORECASE)
+
+
+_NAMED_MODEL = "the agent is given a model name; pass a chat model object with its limits set instead"
+
+
+@dataclass(frozen=True)
+class FixOptions:
+    timeout: float | None = None
+    max_tokens: int | None = None
+
+
+def span(module: Module, node: ast.expr) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Convert ast byte offsets into character positions."""
+
+    def position(line: int, offset: int) -> tuple[int, int]:
+        text = module.source.lines[line - 1]
+        return line, len(text.encode("utf-8")[:offset].decode("utf-8", errors="ignore"))
+
+    assert node.end_lineno is not None and node.end_col_offset is not None
+    return position(node.lineno, node.col_offset), position(node.end_lineno, node.end_col_offset)
+
+
+def check_calls(project: Project, options: FixOptions) -> tuple[list[Finding], list[Unchecked]]:
+    values = Values(project)
+    timeouts, unknown_timeouts = check_timeouts(project, options, values)
+    tokens, unknown_tokens = check_tokens(project, options, values)
+    findings = [
+        *timeouts, *check_failures(project, values), *tokens, *check_logging(project, values),
+        *check_step_limits(project, values),
+    ]
+    return findings, unknown_timeouts + unknown_tokens
+
+
+# Why a setting could not be checked.
+_VIA_KWARGS = "options are passed in as ** arguments, which are not followed"
+_VIA_HTTP_CLIENT = "a custom http_client may set its own limit"
+_VIA_EXTRAS = "options are passed in a dictionary that could not be followed"
+_CREATED_ELSEWHERE = "the client could not be traced to where it is created"
+_AGENT_MODEL = "the agent's model could not be traced to where it is created"
+_MODULE_TIMEOUT = "openai.timeout is set in code that may not run before this call"
+_STREAMED = "the answer is streamed, so the call is left for you to change"
+_SET_ELSEWHERE = "the value comes from a variable, a Timeout object or a later change, so change it where it is set"
+_SET_LATER = "client.timeout is set in code that may not run before this call"
+_LIMIT_LATER = "max_tokens is set in code that may not run before the model is used"
+_PASSED_IN = "a client or model passed in may be used instead of the one created in the code"
+_ANOTHER = "something other than what was found here may be used in its place, and the change may not suit it"
+_MAYBE_LIMITED = "a time limit is set around a call that may be to this code, or to something else with the same name"
+_SERVICE_DEFAULT = "the older completions API applies a default that the library does not state"
+
+
+def _hidden_agent_models(project: Project, rule_id: int) -> list[Unchecked]:
+    """Agents given a model, by variable, whose settings are out of sight."""
+    hidden = []
+    for agent in project.agents:
+        assert agent.origin is not None and agent.module is not None
+        model = agent.origin.args[0] if agent.origin.args else keyword(agent.origin, "model")
+        if agent.api != "agent" or model is None or isinstance(model, ast.Constant):
+            continue
+        target = project.resolve(agent.module, model)
+        if target is None or target.origin is None or Also.PASSED_IN in target.also:
+            reason = _PASSED_IN if target is not None and target.origin is not None else _AGENT_MODEL
+            hidden.append(Unchecked(rule_id, agent.module.rel, agent.origin.lineno, reason))
+    return hidden
+
+
+def _effective(
+    values: Values, module: Module, layers: list[ast.Call], names: tuple[str, ...], timeout: bool = False,
+) -> tuple[Option, ast.Call | None]:
+    """The first layer, most specific first, that says anything about an option."""
+    for layer in layers:
+        option = values.option(module, layer, names, timeout)
+        if option.state is not State.MISSING:
+            return option, layer
+    return MISSING, None
+
+
+def _calls_by_origin(project: Project) -> dict[ast.Call, list[AICall]]:
+    users: dict[ast.Call, list[AICall]] = defaultdict(list)
+    for call in project.calls:
+        if call.target.origin is not None:
+            users[call.target.origin].append(call)
+    return users
+
+
+# -- 1. timeouts ----------------------------------------------------------------
+
+
+def _timeout_text(target: Target, none: Option | None, retries: int | None) -> tuple[str, str]:
+    """Severity and explanation. See docs/library-defaults.md."""
+    if none is not None:
+        effect = "switches the time limit off, so the app sets no limit on how long a call may take."
+        if none.literal:
+            return "high", f"timeout=None {effect}"
+        if none.certain:
+            return "high", f"The timeout used here is None, which {effect}"
+        return "high", f"The timeout used here can be None, which {effect}"
+    if target.api == "langchain":
+        return "high", (
+            "No timeout is set. LangChain passes the unset value on as None, which switches off "
+            "the provider library's own limit, so the app sets no limit on how long a call may take."
+        )
+    if target.library == "groq":
+        return "low", (
+            "No explicit timeout. The Groq library's default applies: "
+            + _longest_wait("60 seconds", 1, retries)
+        )
+    return "medium", (
+        "No explicit timeout. The OpenAI library's default applies: " + _longest_wait("10 minutes", 10, retries)
+    )
+
+
+def _longest_wait(attempt: str, minutes: int, retries: int | None) -> str:
+    if retries is None:
+        return f"{attempt} per attempt, and any retries add to that."
+    total = minutes * (retries + 1)
+    about = f"so a user could wait about {total} minute{'s' * (total != 1)}."
+    if retries == 0:
+        return f"{attempt}, with no retries, {about}"
+    return f"{attempt} per attempt with {retries} retr{'y' if retries == 1 else 'ies'}, {about}"
+
+
+DEFAULT_RETRIES = 2  # both SDKs, see docs/library-defaults.md
+
+
+def _retries(values: Values, target: Target, calls: tuple[AICall, ...]) -> int | None:
+    """The most retries that apply to a client's calls. None if the code does not show a number."""
+    assert target.module is not None
+    places = [(c.module, c.settings, c) for c in calls] or [(target.module, [target.origin], None)]
+    most = 0
+    for module, layers, call in places:
+        if values.changed(target, "max_retries"):
+            return None
+        layer = next((x for x in layers if setting(x, ("max_retries",)) is not State.MISSING), None)
+        if layer is not None:
+            home, value = values.home(module, layer), keyword(layer, "max_retries")
+        elif target.origin is None and call is not None:
+            option, value, home = values.module_option(call, "max_retries")
+            if option.state is State.UNKNOWN:
+                return None
+        else:
+            home, value = module, None
+        if value is None:
+            if layer is not None:
+                return None  # given in ** arguments
+            most = max(most, DEFAULT_RETRIES)
+            continue
+        for found in values.written(home, value):
+            number = found[1].value if found is not None and isinstance(found[1], ast.Constant) else None
+            if type(number) is not int:
+                return None
+            most = max(most, number)
+    return most
+
+
+def _why_unsure(target: Target) -> str:
+    """Why an option should not just be added where a client or model is made."""
+    if not target.certain:
+        return "the AI provider could not be determined"
+    return _ANOTHER if Also.ANOTHER in target.also else ""
+
+
+def _constructor_timeout(values: Values, target: Target) -> tuple[Option, str]:
+    """The timeout given to a client, and why it is unknown if it is."""
+    assert target.origin is not None and target.module is not None
+    option = values.option(target.module, target.origin, TIMEOUT, timeout=True)
+    # A custom http_client can carry its own timeout, but only the SDKs honour it.
+    custom = keyword(target.origin, "http_client") if target.api == "sdk" else None
+    if option.state in (State.SET, State.NONE) or custom is None:
+        return option, _VIA_KWARGS
+    for value in [custom, *target.module.lookup(custom)]:
+        if isinstance(value, ast.Call):
+            carried = values.option(target.module, value, TIMEOUT, timeout=True)
+            if carried.state in (State.SET, State.NONE):
+                return replace(carried, literal=False), ""
+    return Option(State.UNKNOWN), _VIA_HTTP_CLIENT
+
+
+def _calls_through(project: Project, users: dict[ast.Call, list[AICall]]) -> dict[ast.Call, list[AICall]]:
+    """Calls of agents, listed under the model that each agent is built from."""
+    through: dict[ast.Call, list[AICall]] = defaultdict(list)
+    for agent in project.agents:
+        assert agent.origin is not None and agent.module is not None
+        model = agent.origin.args[0] if agent.origin.args else keyword(agent.origin, "model")
+        target = project.resolve(agent.module, model) if agent.api == "agent" and model is not None else None
+        if target is not None and target.origin is not None:
+            through[target.origin] += users[agent.origin]
+    return through
+
+
+def check_timeouts(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
+    findings: list[Finding] = []
+    unchecked = _hidden_agent_models(project, 1)
+    users = _calls_by_origin(project)
+    deadlines = Deadlines(values)
+    limited = {call: deadlines.covers(call) for call in project.calls}
+    covered = {call for call, answer in limited.items() if answer}
+
+    def add(module: Module, node: ast.expr, target: Target, none: Option | None, possible: bool,
+            why_manual="", calls: tuple[AICall, ...] = ()) -> None:
+        severity, message = _timeout_text(target, none, _retries(values, target, calls) if none is None else None)
+        seconds = format(options.timeout or TIMEOUT_SECONDS.get(target.library, DEFAULT_TIMEOUT_SECONDS), "g")
+        if none is not None and not none.literal:
+            why_manual = why_manual or _SET_ELSEWHERE
+        edit = None
+        if not why_manual:
+            edit = Edit("timeout", *span(module, node), "timeout", seconds, TIMEOUT)
+        findings.append(Finding(
+            1, severity, module.rel, node.lineno, message,
+            f"Set an explicit limit, for example timeout={seconds}.",
+            possible or none is not None and not none.certain, edit, why_manual,
+        ))
+
+    given: dict[AICall, tuple[Option, ast.expr | None]] = {}
+    reasons: dict[AICall, str] = {}
+    for call in project.calls:
+        layers = [c for c in call.settings if c is not call.target.origin]
+        given[call] = (
+            (Option(State.SET), None) if call in covered
+            else _effective(values, call.module, layers, TIMEOUT, timeout=True)
+        )
+        reasons[call] = _VIA_KWARGS
+        if limited[call] is None and given[call][0].state is not State.SET:
+            given[call], reasons[call] = (Option(State.UNKNOWN), None), _MAYBE_LIMITED
+        if call.target.api == "sdk" and given[call][0].state is State.MISSING:
+            later, attribute, _ = values.later_option(call.target, "timeout", call)
+            if later.state is not State.MISSING:
+                given[call] = replace(later, literal=False), attribute
+                reasons[call] = _SET_LATER
+
+    through = _calls_through(project, users)
+    for target in project.constructors:
+        assert target.origin is not None and target.module is not None
+        option, reason = _constructor_timeout(values, target)
+        if option.state is State.SET:
+            continue
+        direct = users[target.origin]
+        calls = {c: given[c][0].state for c in direct}
+        # Only a limit around an agent's run says anything about the model inside it.
+        calls |= {c: State.SET if c in covered else State.MISSING for c in through.get(target.origin, ())}
+        hidden = [c for c, s in calls.items() if s is State.UNKNOWN]
+        if calls and not hidden and State.MISSING not in calls.values():
+            continue
+        if option.state is State.UNKNOWN:
+            unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, reason))
+            continue
+        if calls and State.MISSING not in calls.values():
+            unchecked += [Unchecked(1, c.module.rel, c.node.lineno, reasons[c]) for c in hidden]
+            continue
+        if not calls and target.api == "sdk":  # used somewhere out of sight
+            later = values.later_option(target, "timeout")[0].state
+            if later is State.UNKNOWN:
+                unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, _SET_LATER))
+            if later in (State.SET, State.UNKNOWN):
+                continue
+        # With no call that is known to use it, each call may set its own limit.
+        add(target.module, target.origin, target, option if option.state is State.NONE else None,
+            not target.certain or not calls, _why_unsure(target),
+            tuple(c for c in direct if calls[c] is State.MISSING))
+
+    for agent in project.agents:
+        if agent.api == "agent" and agent.library != "unknown":  # built from a model name
+            assert agent.origin is not None and agent.module is not None
+            runs = users[agent.origin]
+            if not (runs and covered.issuperset(runs)):
+                add(agent.module, agent.origin, replace(agent, api="langchain"), None, False, _NAMED_MODEL)
+
+    judged: set[ast.expr] = set()  # one with_options(timeout=None) can apply to many calls
+    for call in project.calls:
+        if call.target.api not in ("sdk", "langchain"):
+            continue
+        option, layer = given[call]
+        if option.state is State.MISSING and call.target.origin is not None and Also.PASSED_IN in call.target.also:
+            unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, _PASSED_IN))
+        manual = _STREAMED if call.streaming else ""
+        if option.state is State.NONE and layer is not None:
+            if layer not in judged:
+                home = values.home(call.module, layer)
+                add(home, layer, call.target, option, False, manual if layer is call.node else "")
+            judged.add(layer)
+        elif option.state is State.SET or call.target.origin is not None:
+            continue  # visible here, or already judged at the constructor
+        elif option.state is State.MISSING and call.target.certain:  # the module-level `openai` client
+            option, _, _ = values.module_option(call, "timeout")
+            if option.state is State.UNKNOWN:
+                unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, _MODULE_TIMEOUT))
+            elif option.state is not State.SET:
+                none = replace(option, literal=False) if option.state is State.NONE else None
+                doubted = Also.ANOTHER in call.target.also
+                manual = manual or (_ANOTHER if doubted else "")
+                add(call.module, call.node, replace(call.target, module=call.module), none, doubted, manual, (call,))
+        else:
+            reason = reasons[call] if call.target.certain or limited[call] is None else _CREATED_ELSEWHERE
+            unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, reason))
+    return findings, unchecked
+
+
+# -- 2. failures ----------------------------------------------------------------
+
+_TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
+_CATCH_ALL = {"Exception", "BaseException"}
+_BROAD_SDK = {"APIError", "OpenAIError", "GroqError"}
+_SDK_ROOTS = {"openai", "groq", "httpx", "httpx2", "langchain_core", "tenacity"}
+
+
+class Handling:
+    # LOGGED: recorded, then raised again for the caller to deal with.
+    YES, LOGGED, PARTLY, SWALLOWED, UNKNOWN, NO = range(6)
+
+
+class Raises(Enum):
+    ALWAYS = "the same error is raised again"
+    SOMETIMES = "the same error is raised again on some paths"
+    NEVER = "the error stops here, or is replaced by one of the app's own"
+
+
+_ERROR_REPORTS = {"capture_exception", "print_exc"}
+
+
+def _raises_again(handler: ast.ExceptHandler) -> Raises:
+    """Whether a handler passes on the error it caught, with `raise` or `raise e`."""
+    found = leaves_early = False
+    pending: list[ast.AST] = list(reversed(handler.body))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (*FUNCTIONS, ast.Lambda, ast.ExceptHandler)):
+            continue  # runs at another time, or catches a different error
+        if isinstance(node, ast.Raise) and _same_error(node, handler):
+            found = True
+        elif isinstance(node, (ast.Return, ast.Continue, ast.Break, ast.Raise)) and not found:
+            leaves_early = True
+        if isinstance(node, (ast.stmt, ast.match_case)):
+            pending += [c for c in ast.iter_child_nodes(node) if isinstance(c, (ast.stmt, ast.match_case))]
+    if not found:
+        return Raises.NEVER
+    last = handler.body[-1]
+    always = isinstance(last, ast.Raise) and _same_error(last, handler) and not leaves_early
+    return Raises.ALWAYS if always else Raises.SOMETIMES
+
+
+def _same_error(node: ast.Raise, handler: ast.ExceptHandler) -> bool:
+    return node.exc is None or isinstance(node.exc, ast.Name) and node.exc.id == handler.name
+
+
+def _reports_error(module: Module, handler: ast.ExceptHandler) -> bool:
+    return any(
+        is_log_call(module, node) or isinstance(node, ast.Call) and attr_name(node) in _ERROR_REPORTS
+        for node in ast.walk(handler)
+    )
+
+
+def _handlers_result(module: Module, handlers: list[ast.ExceptHandler]) -> int:
+    """What the except clauses of one try do about a failed AI call, taken in order."""
+    result, let_through = Handling.NO, False
+    for handler in handlers:
+        this = _handler_result(module, handler)
+        again = _raises_again(handler)
+        if again is not Raises.NEVER and this != Handling.NO:
+            if _reports_error(module, handler):
+                this = max(this, Handling.LOGGED)
+            else:
+                let_through = let_through or this in (Handling.YES, Handling.PARTLY)
+                this = Handling.NO if again is Raises.ALWAYS else max(this, Handling.PARTLY)
+        elif let_through:  # `except RateLimitError: raise` comes first, so this one never sees it
+            this = max(this, Handling.PARTLY)
+        result = min(result, this)
+    return result
+
+
+def _handler_result(module: Module, handler: ast.ExceptHandler) -> int:
+    """What one except clause covers, before looking at whether it raises the error again."""
+    result = _caught(module, handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type])
+    silent = all(
+        isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+        for s in handler.body
+    )
+    if silent and result in (Handling.YES, Handling.PARTLY):
+        return Handling.SWALLOWED
+    return result
+
+
+def _caught(module: Module, types: list[ast.expr | None]) -> int:
+    """Whether these error types include the ones that AI calls raise. None stands for a bare except."""
+    result = Handling.NO
+    for kind in types:
+        dotted = module.qualname(kind) if kind is not None else None
+        if kind is None or (isinstance(kind, ast.Name) and kind.id in _CATCH_ALL):
+            result = Handling.YES
+        elif dotted and dotted.split(".")[0] in _SDK_ROOTS:
+            broad = dotted.rpartition(".")[2] in _BROAD_SDK
+            result = min(result, Handling.YES if broad else Handling.PARTLY)
+        elif not (isinstance(kind, ast.Name) and _is_builtin_error(kind.id)):
+            result = min(result, Handling.UNKNOWN)
+    return result
+
+
+def _suppressed(project: Project, module: Module, block: ast.With | ast.AsyncWith, follow_helpers: bool) -> int:
+    """What the context managers around some code do about failed AI calls."""
+    result = Handling.NO
+    for item in block.items:
+        made = [item.context_expr] if isinstance(item.context_expr, ast.Call) else module.lookup(item.context_expr)
+        for call in made:
+            if isinstance(call, ast.Call) and attr_name(call) == "suppress":
+                caught = _caught(module, call.args)
+                result = min(result, Handling.SWALLOWED if caught in (Handling.YES, Handling.PARTLY) else caught)
+            elif isinstance(call, ast.Call):
+                result = min(result, _manager_handling(project, module, call, follow_helpers))
+    return result
+
+
+def _manager_handling(project: Project, module: Module, call: ast.Call, follow_helpers: bool) -> int:
+    """What one of the project's own context managers does about errors in its block."""
+    method = module.method(call.func)
+    found = (module, method) if method is not None else project.find_function(module, call.func)
+    if found is None:
+        named = project.classes_named.get(attr_name(call), ())
+        exits = [method_of(owner, name) for owner in named for name in ("__exit__", "__aexit__")]
+        # An error stops there only if the method returns something true.
+        may_stop = any(
+            not (isinstance(value, ast.Constant) and not value.value)
+            for owner in named for method in exits for value in project.classes[owner].returned.get(method, ())
+        )
+        return Handling.UNKNOWN if may_stop else Handling.NO
+    home, function = found
+    if not _decorated_as_manager(function):
+        return Handling.NO
+    yields = [n for n in ast.walk(function) if isinstance(n, ast.Yield) and home.scope(n) is function]
+    if not follow_helpers:
+        return Handling.UNKNOWN
+    return max((_local_handling(project, home, n, follow_helpers=False) for n in yields), default=Handling.UNKNOWN)
+
+
+def _is_builtin_error(name: str) -> bool:
+    value = getattr(builtins, name, None)
+    return isinstance(value, type) and issubclass(value, BaseException)
+
+
+def _decorated_as_manager(function: ast.AST) -> bool:
+    names = (d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", "") for d in function.decorator_list)
+    return any(name in ("contextmanager", "asynccontextmanager") for name in names)
+
+
+def _helper_handling(project: Project, module: Module, function: ast.Lambda) -> int:
+    """What a helper does about failures of the lambda it is given, as in `safely(lambda: ...)`."""
+    call = module.parents[function]
+    named = None
+    if isinstance(call, ast.keyword):
+        named, call = call.arg, module.parents[call]
+    if not isinstance(call, ast.Call) or function is call.func:
+        return Handling.NO
+    method = module.method(call.func)
+    found = (module, method) if method is not None else project.find_function(module, call.func)
+    if found is None:
+        # These only run it. What any other library does with it is out of sight.
+        dotted = module.qualname(call.func) or attr_name(call)
+        plain = dotted.split(".")[0] in ("asyncio", "functools") or hasattr(builtins, dotted)
+        return Handling.NO if plain or attr_name(call) in ("run_in_executor", "submit") else Handling.UNKNOWN
+    owner, helper = found
+    if named is None:
+        position = call.args.index(function) + int(method is not None)
+        given = [*helper.args.posonlyargs, *helper.args.args][position:position + 1]
+        named = given[0].arg if given else None
+    runs = [
+        use for use in owner.uses(helper).get(named, ())
+        if isinstance(owner.parents[use], ast.Call) and owner.parents[use].func is use
+    ]
+    if not runs:
+        return Handling.UNKNOWN  # passed on to something else
+    return max(_local_handling(project, owner, run, follow_helpers=False) for run in runs)
+
+
+def _local_handling(project: Project, module: Module, node: ast.AST, follow_helpers: bool = True) -> int:
+    """How failures of `node` are handled inside its own function.
+
+    `follow_helpers` allows one step into a helper or context manager that runs the code.
+    """
+    result, child = Handling.NO, node
+    for parent in module.ancestors(node):
+        if isinstance(parent, _TRIES) and child in parent.body:
+            result = min(result, _handlers_result(module, parent.handlers))
+        elif isinstance(parent, (ast.With, ast.AsyncWith)) and child in parent.body:
+            result = min(result, _suppressed(project, module, parent, follow_helpers))
+        elif isinstance(parent, ast.Lambda) and follow_helpers:
+            result = min(result, _helper_handling(project, module, parent))
+        elif isinstance(parent, FUNCTIONS):
+            break
+        child = parent
+    return result
+
+
+_MAX_CALLERS_UP = 6
+
+
+def _handling(values: Values, module: Module, node: ast.AST, when: When, depth: int = 0) -> int:
+    """What happens to failures of a call, judged where they are raised: here, or where it is awaited or read."""
+    node, when = in_thread(module, node, when)
+    if when is When.NOW:
+        return _handling_at(values, module, node, depth)
+
+    def judge(step: Step) -> set[tuple[int, bool]]:
+        found = {(_place_handling(values, place, depth), _shows_waiting(place)) for place in step.places}
+        return found | {(Handling.UNKNOWN, False)} if step.unknown else found
+
+    kind = When.READ if when is When.READ else When.AWAITED
+    outcomes = follow(values, module, node, kind, judge, ("handling", depth))
+    results = {result for result, waits in outcomes if waits or when is not When.PERHAPS_AWAITED}
+    if when is When.PERHAPS_AWAITED and (not results or len(results) < len(outcomes)):
+        results.add(_handling_at(values, module, node, depth))  # what it does if the client is a sync one
+    if not results:  # never awaited, so nothing sees the error, or never read, so nothing was sent
+        return Handling.UNKNOWN if when is When.READ else Handling.NO
+    return results.pop() if len(results) == 1 else Handling.UNKNOWN
+
+
+def _shows_waiting(place: Place) -> bool:
+    return isinstance(place.node, ast.Await) or place.how in (How.KEPT, How.UNCLEAR)
+
+
+def _place_handling(values: Values, place: Place, depth: int) -> int:
+    if place.how is How.KEPT:
+        return Handling.YES
+    if place.how is How.UNCLEAR:
+        return Handling.UNKNOWN
+    result = _handling_at(values, place.module, place.node, depth)
+    if place.how is How.HANDED_ON:  # it may be read later, outside any handling here
+        return Handling.NO if result == Handling.NO else Handling.UNKNOWN
+    return Handling.UNKNOWN if place.how is How.BY_OTHER_CODE and result == Handling.NO else result
+
+
+def _handling_at(values: Values, module: Module, node: ast.AST, depth: int) -> int:
+    """Handling in this function or, failing that, in the functions that call it."""
+    local = _local_handling(values.project, module, node)
+    function = module.function(node)
+    if local in (Handling.YES, Handling.SWALLOWED):
+        return local
+    above = _caller_handling(values, module, function, depth) if function is not None else Handling.NO
+    if local == Handling.LOGGED:
+        # Logging an error and leaving it to the caller is a decision, unless no caller handles it.
+        return Handling.YES if above == Handling.UNKNOWN else above
+    return min(local, above)
+
+
+def _caller_handling(values: Values, module: Module, function: ast.AST, depth: int) -> int:
+    """What every caller of a function does about its failures, or UNKNOWN if they differ.
+
+    A function that calls itself runs out of depth, so it is UNKNOWN too. Answers are kept for
+    each depth, because functions that call each other many times would otherwise multiply.
+    """
+    key = (function, depth)
+    kept = values.project.caller_handling
+    if key not in kept:
+        result = Handling.UNKNOWN
+        # A decorator may handle failures or register a framework route.
+        calls = values.calls_of(function) if depth < _MAX_CALLERS_UP else None
+        if calls is not None and calls.known:
+            when = when_called(module, function)
+            results = {_handling(values, m, c, when, depth + 1) for m, c in calls.known}
+            result = results.pop() if len(results) == 1 else Handling.UNKNOWN
+            # A call that may be to this function counts only against what the known ones show.
+            if result in (Handling.YES, Handling.SWALLOWED) and any(
+                _handling(values, m, c, when, depth + 1) not in (Handling.YES, Handling.SWALLOWED)
+                for m, c in calls.possible
+            ):
+                result = Handling.UNKNOWN
+        kept[key] = result
+    return kept[key]
+
+
+def _unhandled_stream(values: Values, call: AICall) -> tuple[bool, bool]:
+    """Whether errors while reading a stream escape, and whether that is only possible."""
+
+    def judge(step: Step) -> set[int]:
+        found = {_reading_handling(values, place) for place in step.places}
+        return found | {Handling.UNKNOWN} if step.unknown else found
+
+    results = follow(values, call.module, call.node, When.READ, judge, "stream")
+    escapes = Handling.NO in results
+    return escapes or Handling.UNKNOWN in results, not escapes
+
+
+def _reading_handling(values: Values, place: Place) -> int:
+    if place.how is not How.RAISED:
+        return Handling.UNKNOWN
+    result = _handling_at(values, place.module, place.node, 0)
+    function = place.module.function(place.node)
+    if result == Handling.UNKNOWN and _local_handling(values.project, place.module, place.node) == Handling.NO:
+        # With no caller or decorator to look at, what this function shows is all there is.
+        if function is not None and not function.decorator_list:
+            calls = values.calls_of(function)
+            if calls is None and not values.project.callers.get(function.name) or calls is not None and not (
+                calls.known or calls.possible
+            ):
+                return Handling.NO
+    return result
+
+
+def _raised_again_here(module: Module, node: ast.AST) -> bool:
+    child = node
+    for parent in module.ancestors(node):
+        if isinstance(parent, FUNCTIONS):
+            return False
+        if isinstance(parent, _TRIES) and child in parent.body:
+            for handler in parent.handlers:
+                if _raises_again(handler) is not Raises.NEVER and _handler_result(module, handler) != Handling.NO:
+                    return True
+        child = parent
+    return False
+
+
+def check_failures(project: Project, values: Values) -> list[Finding]:
+    findings = []
+    fix = (
+        "Catch the library's base error (openai.APIError, groq.APIError), or the errors your "
+        "LangChain model raises, and return a safe fallback."
+    )
+    messages = {
+        Handling.PARTLY: "Only some failures of this AI call are caught; others would reach the user.",
+        Handling.SWALLOWED: "Failures of this AI call are caught but silently ignored, so nobody will know.",
+        Handling.UNKNOWN: "No failure handling was found for this AI call in this function. "
+                          "It may be handled by a caller that could not be traced.",
+        Handling.NO: "If this AI call finally fails, after any built-in retries, nothing handles the error.",
+    }
+    raised_again = {
+        Handling.UNKNOWN: "Errors from this AI call are caught but raised again, so they are not handled here. "
+                          "A caller that could not be traced may handle them.",
+        Handling.NO: "Errors from this AI call are caught but raised again, and nothing after that handles them.",
+    }
+    stream_fix = "Read the stream inside the same try block as the call, and decide what the user sees if it stops early."
+    for call in project.calls:
+        if call.target.has_fallbacks:
+            continue
+        node, when = start(call)
+        result = _handling(values, call.module, node, when)
+        if result == Handling.YES:
+            # A LangChain stream sends nothing until it is read, so it has been judged there already.
+            judged = when is When.READ or not call.streaming
+            escapes, possible = _unhandled_stream(values, call) if not judged else (False, False)
+            if escapes:
+                text = (
+                    "Starting this streamed answer is covered by error handling, but it may be read somewhere "
+                    "that is not. An error part-way through is raised where it is read."
+                    if possible else
+                    "Starting this streamed answer is covered by error handling, but reading it is not. An error "
+                    "part-way through is raised where it is read, outside that handling."
+                )
+                findings.append(Finding(
+                    2, "high", call.module.rel, call.node.lineno, text, stream_fix,
+                    possible or not call.visibly_streams,
+                ))
+            continue
+        message = messages[result]
+        if result in (Handling.UNKNOWN, Handling.NO) and _raised_again_here(call.module, call.node):
+            message = raised_again[result]
+        # `invoke` and the like say what they do, but `transform`, `run` or a direct call may be to anything.
+        doubted = Also.ANOTHER in call.target.also and call.target.api != "sdk" and call.method not in RUN_METHODS
+        possible = result in (Handling.PARTLY, Handling.UNKNOWN) or call.target.api == "graph" or doubted
+        severity = "medium" if result == Handling.SWALLOWED else "high"
+        findings.append(
+            Finding(2, severity, call.module.rel, call.node.lineno, message, fix, possible)
+        )
+    return findings
+
+
+# -- 3. token limits ------------------------------------------------------------
+
+
+_SERVER = "the parameter name depends on the Azure or custom server version"
+_PASSED_IN_SERVER = "a client passed in may be used here, and its server may not accept this option"
+_OLD_NAME = "max_tokens is used here, which reasoning models reject, so replace it with max_completion_tokens"
+_FILLS_CONTEXT = "the limit has to leave room for the prompt, because this older model counts both together"
+
+
+def _model_name(call: ast.Call) -> str:
+    model = keyword(call, "model") or keyword(call, "model_name")
+    if model is None and call.args:
+        model = call.args[0]
+    return model.value if isinstance(model, ast.Constant) and isinstance(model.value, str) else ""
+
+
+def _token_budget(call: ast.Call, options: FixOptions) -> int:
+    if options.max_tokens:
+        return options.max_tokens
+    name = _model_name(call)
+    if _REASONING.search(name):
+        return TOKENS_REASONING
+    return TOKENS_STANDARD if _PLAIN_CHAT.search(name) else TOKENS_UNKNOWN
+
+
+def _with_extras(state: State, extras: ast.expr | None, names: tuple[str, ...]) -> State:
+    """Look inside a dictionary of extra options when the call itself sets no limit."""
+    if state is not State.MISSING or extras is None:
+        return state
+    return min((dict_value(extras, n) for n in names), key=list(State).index)
+
+
+def _other_server(values: Values, target: Target, call: AICall | None = None) -> str:
+    """Why a client or model may not accept the usual options, or "" if it uses the provider's own server."""
+    if Also.OTHER_SERVER in target.also or any(values.changed(target, name) for name in SERVER_OPTIONS):
+        return _SERVER
+    if target.origin is not None:
+        return _PASSED_IN_SERVER if call is not None and Also.PASSED_IN in target.also else ""
+    if target.library == "azure":
+        return _SERVER
+    if call is None or not target.certain:
+        return ""
+    changed = (values.module_option(call, name)[0].state for name in (*SERVER_OPTIONS, "api_type"))
+    return _SERVER if any(state in (State.SET, State.UNKNOWN) for state in changed) else ""  # openai.base_url = "..."
+
+
+def _old_name(call: ast.Call, name: str, option: Option) -> str:
+    """Why `max_tokens=None` should not just be given a number: the edit would keep a name some models reject."""
+    if option.state is not State.NONE or not option.literal or keyword(call, name) is not None:
+        return ""
+    return "" if _PLAIN_CHAT.search(_model_name(call)) else _OLD_NAME
+
+
+def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
+    findings: list[Finding] = []
+    unchecked = _hidden_agent_models(project, 3)
+    users = _calls_by_origin(project)
+
+    def add(module: Module, node: ast.Call, name: str, names, option: Option, possible: bool, manual: str) -> None:
+        budget = _token_budget(node, options)
+        text = "No limit on answer length was found for this model."
+        if option.state is State.NONE:
+            text = f"The answer length limit is set to {option.shown}, which means no limit."
+            if not option.certain:
+                text = f"The answer length limit used here can be {option.shown}, which means no limit."
+                possible = True
+            if not option.literal:
+                manual = manual or _SET_ELSEWHERE
+        edit = None
+        if not manual:
+            edit = Edit("tokens", *span(module, node), name, str(budget), names)
+        findings.append(Finding(
+            3, "medium", module.rel, node.lineno, text,
+            f"Set {name}, for example {name}={budget}. Too tight a limit can cut answers off, and "
+            "reasoning models may return an empty answer.",
+            possible, edit, manual,
+        ))
+
+    for call in project.calls:
+        if call.target.api == "langchain" and call.target.kind == "chat":
+            created = call.target.origin
+            if created is None or Also.PASSED_IN in call.target.also:
+                state = _effective(
+                    values, call.module, [layer for layer in call.settings if layer is not created], CHAT_TOKENS
+                )[0].state
+                if state in (State.MISSING, State.UNKNOWN):
+                    reason = _CREATED_ELSEWHERE if created is None else _PASSED_IN
+                    unchecked.append(Unchecked(3, call.module.rel, call.node.lineno, reason))
+        if call.target.api != "sdk" or call.kind not in SDK_TOKEN_OPTIONS:
+            continue
+        names = SDK_TOKEN_OPTIONS[call.kind]
+        option = values.option(call.module, call.node, names)
+        direct = option.state
+        state = _with_extras(direct, keyword(call.node, "extra_body"), names)
+        if state is State.UNKNOWN:
+            reason = _VIA_KWARGS if direct is State.UNKNOWN else _VIA_EXTRAS
+            unchecked.append(Unchecked(3, call.module.rel, call.node.lineno, reason))
+        if state in (State.SET, State.UNKNOWN):
+            continue
+        if call.kind == "completions":
+            unchecked.append(Unchecked(3, call.module.rel, call.node.lineno, _SERVICE_DEFAULT))
+            continue
+        name = names[-1]
+        # One in extra_body would override a limit added to the call.
+        option = replace(option, state=state, literal=option.literal and state is direct)
+        manual = _other_server(values, call.target, call)
+        if call.target.origin is None and not call.target.certain:
+            manual = _CREATED_ELSEWHERE
+        elif Also.ANOTHER in call.target.also:
+            manual = _ANOTHER
+        elif call.streaming:
+            manual = manual or _STREAMED
+        manual = manual or _old_name(call.node, name, option)
+        # The limit belongs to the call, so it does not matter which client of the SDK makes it.
+        is_sdk_call = (call.target.certain or call.target.is_async is not None) and Also.ANOTHER not in call.target.also
+        add(call.module, call.node, name, names, option, not is_sdk_call, manual)
+
+    for agent in project.agents:
+        if agent.api == "agent" and agent.library != "unknown":
+            assert agent.origin is not None and agent.module is not None
+            add(agent.module, agent.origin, "max_tokens", CHAT_TOKENS, MISSING, False, _NAMED_MODEL)
+
+    for target in project.constructors:
+        if target.api != "langchain" or target.kind == "embeddings":
+            continue
+        assert target.origin is not None and target.module is not None
+        extra = keyword(target.origin, "model_kwargs")
+        option = values.option(target.module, target.origin, CHAT_TOKENS)
+        direct = option.state
+        state = _with_extras(direct, extra, CHAT_TOKENS)
+        # LangChain limits the older text models itself, unless told not to with max_tokens=-1.
+        if state is State.SET or target.kind == "text" and state is not State.NONE:
+            continue
+        calls = {
+            c: _effective(
+                values, c.module, [layer for layer in c.settings if layer is not target.origin], CHAT_TOKENS
+            )[0].state
+            for c in users[target.origin]
+        }
+        reasons = dict.fromkeys(calls, _VIA_KWARGS)
+        for call, given in calls.items():
+            later = values.later_option(target, "max_tokens", call)[0].state
+            if given is State.MISSING and later in (State.SET, State.UNKNOWN):
+                calls[call], reasons[call] = later, _LIMIT_LATER
+        if not calls and values.changed(target, "max_tokens"):
+            unchecked.append(Unchecked(3, target.module.rel, target.origin.lineno, _LIMIT_LATER))
+            continue
+        hidden = [c for c, s in calls.items() if s is State.UNKNOWN]
+        if calls and all(s is State.SET for s in calls.values()):
+            continue
+        if state is State.UNKNOWN:
+            reason = _VIA_KWARGS if direct is State.UNKNOWN else _VIA_EXTRAS
+            unchecked.append(Unchecked(3, target.module.rel, target.origin.lineno, reason))
+            continue
+        if calls and all(s in (State.SET, State.UNKNOWN) for s in calls.values()):
+            unchecked += [Unchecked(3, c.module.rel, c.node.lineno, reasons[c]) for c in hidden]
+            continue
+        manual = _why_unsure(target)
+        if target.kind == "text":
+            manual = _FILLS_CONTEXT
+        elif server := _other_server(values, target):
+            manual = server
+        elif extra is not None:
+            manual = "model_kwargs is also used here, so the two could conflict"
+        elif any(c.streaming for c in calls):
+            manual = "this model's answers are streamed, so it is left for you to change"
+        add(target.module, target.origin, "max_tokens", CHAT_TOKENS,
+            replace(option, state=state), not target.certain, manual)
+    return findings, unchecked
+
+
+# -- 4. logging -----------------------------------------------------------------
+
+_LOG_WORDS = {"log", "logs", "logger", "loggers", "logging"}
+_NOT_LOGS = ("catalog", "dialog", "blog", "backlog", "analog", "prolog", "epilog", "changelog")
+_LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "log", "success", "trace"}
+_TRACING = {"langsmith", "langfuse", "opentelemetry", "mlflow", "wandb", "traceloop", "phoenix", "logfire", "helicone"}
+# Methods that return a logger, called on another logger.
+_LOGGER_METHODS = {"bind", "unbind", "try_unbind", "new", "opt", "patch", "getChild"}
+# Whether each name is given a logger, because a file may use one name many times.
+_LOGGERS: WeakKeyDictionary[Binding, bool] = WeakKeyDictionary()
+
+
+def _is_logger(module: Module, expr: ast.AST) -> bool:
+    """Whether an expression makes a logger, or is named like one."""
+    while isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr in _LOGGER_METHODS:
+        expr = expr.func.value
+    if isinstance(expr, ast.Call):
+        return attr_name(expr) in ("getLogger", "get_logger")
+    dotted = module.qualname(expr) or ""
+    if dotted == "logging" or dotted.startswith(("loguru", "structlog")):
+        return True
+    return _named_like_a_logger(expr.attr if isinstance(expr, ast.Attribute) else getattr(expr, "id", ""))
+
+
+def _named_like_a_logger(name: str) -> bool:
+    """Such as log, _logger, auditLog or applog, but not catalog or login."""
+    words = [w.lower() for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", name)]
+    return any(w in _LOG_WORDS or w.endswith(("log", "logger")) and not w.endswith(_NOT_LOGS) for w in words)
+
+
+def is_log_call(module: Module, node: ast.AST) -> bool:
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        return False
+    if node.func.attr not in _LOG_METHODS:
+        return False
+    if _is_logger(module, node.func.value):
+        return True
+    binding = module.binding(node.func.value)
+    if binding is None:
+        return False
+    if binding not in _LOGGERS:
+        _LOGGERS[binding] = any(isinstance(v, ast.Call) and _is_logger(module, v) for v in binding.values)
+    return _LOGGERS[binding]
+
+
+def _logs_by_function(module: Module) -> dict[ast.AST | None, list[ast.AST]]:
+    """Log calls in each function, counting those in functions nested inside it. None is module level."""
+    logs: dict[ast.AST | None, list[ast.AST]] = defaultdict(list)
+    for node in module.nodes:
+        if is_log_call(module, node):
+            around = [s for s in module.enclosing(node) if isinstance(s, FUNCTIONS)]
+            for function in around or [None]:
+                logs[function].append(node)
+    return logs
+
+
+def _decorator_logs(project: Project, module: Module, function: ast.AST | None) -> list[tuple[Module, ast.AST]]:
+    """Log calls made by project decorators each time they run the function that makes the call."""
+    logs = []
+    for decorator in function.decorator_list if function is not None else ():
+        found = project.find_function(module, decorator.func if isinstance(decorator, ast.Call) else decorator)
+        if found is None:
+            continue
+        owner, definition = found
+        for node in ast.walk(definition):
+            if is_log_call(owner, node) and _runs_a_parameter(owner, owner.function(node), definition):
+                logs.append((owner, node))
+    return logs
+
+
+def _runs_a_parameter(module: Module, function: ast.AST | None, decorator: ast.AST) -> bool:
+    """Whether this is the wrapper inside a decorator: a nested function that calls what it was given."""
+    if function is None or function is decorator:
+        return False  # runs once, when the decorator is applied
+    given = {
+        a.arg for f in module.ancestors(function) if isinstance(f, FUNCTIONS)
+        for a in [*f.args.posonlyargs, *f.args.args, *f.args.kwonlyargs]
+    }
+    return any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in given for n in ast.walk(function)
+    )
+
+
+def _logs_around(project: Project, module: Module, function: ast.AST | None, own: list[ast.AST]) -> tuple[bool, bool]:
+    """Whether calls made in a function are logged when they succeed, and when they fail."""
+    logs = [(module, n) for n in own] + _decorator_logs(project, module, function)
+    on_failure = [any(isinstance(a, ast.ExceptHandler) for a in m.ancestors(n)) for m, n in logs]
+    return not all(on_failure), any(on_failure)
+
+
+def _logging_blocker(call: AICall) -> str:
+    if call.streaming:
+        return "streamed answers arrive after the call returns, so wrapping would record wrong figures"
+    if call.wrapper == "thread":
+        return "the call is run through asyncio.to_thread"
+    if "batch" in call.method:
+        return "a batch is several calls in one, so a single record would mislead"
+    if call.target.api == "graph":
+        return "it is not certain that this graph calls an AI model"
+    if call.target.api == "sdk":
+        if call.target.origin is None and not call.target.certain:
+            return "the client could not be traced, so it may be sync or async"
+    if Also.ANOTHER in call.target.also:
+        return _ANOTHER
+    if call.target.api == "sdk":
+        if call.target.is_async is None:
+            return "the client may be sync or async, depending on how this code is reached"
+        if not call.target.is_async and isinstance(call.module.parents[call.node], ast.Await):
+            return "the call is awaited, but the client that was found is not an async one"
+    return ""
+
+
+def _callbacks(values: Values, call: AICall) -> State:
+    """Whether LangChain callbacks are given to a call, in any of the ways it accepts them."""
+    if call.target.api == "sdk":
+        return State.MISSING
+    given: list[tuple[Module, ast.expr | None]] = []
+    unseen = False
+    for layer in call.settings:
+        module = values.home(call.module, layer)
+        given.append((module, keyword(layer, "callbacks")))
+        configs = [keyword(layer, "config")]
+        if layer is call.node:
+            configs += call.args[1:2]
+        elif attr_name(layer) == "with_config":
+            configs += layer.args[:1]
+            unseen = unseen or setting(layer, ("callbacks",)) is State.UNKNOWN
+        for config in configs:
+            if isinstance(config, ast.Name) and (module.function(config), config.id) in values.given_callbacks(module):
+                return State.SET
+            for found in values.written(module, config) if config is not None else ():
+                entries = list(_config_entries(*found)) if found is not None else [None]
+                unseen = unseen or None in entries
+                given += [entry for entry in entries if entry is not None]
+    for module, value in given:
+        for found in values.written(module, value) if value is not None else ():
+            if found is None:
+                unseen = True
+            elif isinstance(found[1], (ast.List, ast.Tuple)) and not found[1].elts:
+                unseen = unseen or found[1] is not value  # a list that starts empty may be filled later
+            elif not is_none(found[1]):
+                return State.SET
+    return State.UNKNOWN if unseen else State.MISSING
+
+
+def _config_entries(module: Module, config: ast.AST) -> Iterator[tuple[Module, ast.expr] | None]:
+    """The callbacks in a config dictionary or RunnableConfig(...). None stands for one out of sight."""
+    if isinstance(config, ast.List):  # batch accepts one config for each input
+        for item in config.elts[:1]:
+            yield from _config_entries(module, item) if isinstance(item, (ast.Dict, ast.Call)) else [None]
+    elif isinstance(config, ast.Dict):
+        for key, value in zip(config.keys, config.values):
+            if key is None:
+                yield None
+            elif isinstance(key, ast.Constant) and key.value == "callbacks":
+                yield module, value
+    elif isinstance(config, ast.Call) and attr_name(config) in ("dict", "RunnableConfig"):
+        value = keyword(config, "callbacks")
+        if value is not None:
+            yield module, value
+        elif config.args or any(k.arg is None for k in config.keywords):
+            yield None
+    elif not is_none(config):
+        yield None
+
+
+def check_logging(project: Project, values: Values) -> list[Finding]:
+    findings = []
+    traced = any(
+        v.split(".")[0] in _TRACING for m in project.app_modules for v in m.imports.values()
+    )
+    module_logs: dict[Module, dict[ast.AST | None, list[ast.AST]]] = {}
+    logged: dict[tuple[Module, ast.AST | None], tuple[bool, bool]] = {}
+    for call in project.calls:
+        module = call.module
+        if call.wrapper == "logged":
+            continue
+        if module not in module_logs:
+            module_logs[module] = _logs_by_function(module)
+        place = module, module.function(call.node)
+        if place not in logged:
+            logged[place] = _logs_around(project, *place, module_logs[module].get(place[1], []))
+        on_success, on_failure = logged[place]
+        callbacks = _callbacks(values, call) if not on_success else State.MISSING
+        if on_success or callbacks is State.SET:
+            continue
+        elsewhere = bool(module_logs[module])
+        if on_failure:
+            message = "Failures of this AI call are logged, but successful calls leave no record."
+        else:
+            message = "No logging was found in the code that makes this AI call."
+        manual = _logging_blocker(call)
+        edit = None
+        if not manual:
+            is_async = call.target.is_async if call.target.api == "sdk" else call.method in ASYNC_METHODS
+            wrapper = "logged_acall" if is_async else "logged_call"
+            edit = Edit("logging", *span(module, call.node), wrapper=wrapper)
+        findings.append(Finding(
+            4, "medium", module.rel, call.node.lineno, message,
+            "Record model, time taken, tokens and error type for each call, without prompt or answer text.",
+            bool(
+                elsewhere or traced or callbacks is State.UNKNOWN or call.target.api == "graph"
+                or call.target.library == "unknown" and call.target.api == "sdk"
+            ),
+            edit, manual,
+        ))
+    return findings
+
+
+# -- 8. step limits -------------------------------------------------------------
+
+class Steps(Enum):
+    SET = "a limit is set for the run"
+    LIBRARY = "langchain-core's own limit of 25 applies"
+    LOST = "a limit was set with with_config, but 25 applies instead"
+    UNKNOWN = "cannot tell"
+    MISSING = "about 10,000 steps are allowed"
+
+
+def _recursion_state(values: Values, module: Module, config: ast.expr | None) -> State:
+    if config is None:
+        return State.MISSING
+    written = module.lookup(config) if isinstance(config, ast.Name) else []
+    state = dict_value(written[-1] if written else config, "recursion_limit")
+    if state is State.MISSING and written:
+        changed = module.partly_hidden(config) or module.binding(config) in values.filled_in(module, "recursion_limit")
+        return State.UNKNOWN if changed else state
+    return state
+
+
+def _layer_state(values: Values, module: Module, layer: ast.Call) -> State:
+    direct = setting(layer, ("recursion_limit",))
+    if direct is not State.MISSING:
+        return direct
+    return _recursion_state(values, module, layer.args[0] if layer.args else keyword(layer, "config"))
+
+
+def _step_limit(values: Values, call: AICall) -> Steps:
+    """The step limit that applies to one run of an agent.
+
+    batch, abatch, astream_events, astream_log, chains and fallbacks hand the agent a config filled in by
+    langchain-core, whose limit of 25 replaces one set with with_config on the agent itself.
+    See docs/library-defaults.md.
+    """
+    given = keyword(call.node, "config") or (call.args[1] if len(call.args) > 1 else None)
+    at_run = _recursion_state(values, call.module, given)
+    if at_run is State.SET:
+        return Steps.SET
+    layers = call.target.layers
+    names = [attr_name(layer) for layer in layers]
+    chained = call.target.piped_after
+    on_agent = None  # the last with_config applied directly to the agent
+    unsure = at_run is State.UNKNOWN
+    # How many layers there are before the first that is not with_config.
+    plain = next((i for i, name in enumerate(names) if name != "with_config"), len(names))
+    for index, layer in enumerate(layers):
+        if names[index] != "with_config":
+            continue
+        state = _layer_state(values, call.module, layer)
+        direct = index < plain and (chained is None or index < chained)
+        if state is State.SET and not direct:
+            return Steps.SET
+        if state is State.SET:
+            on_agent = layer
+        unsure = unsure or state is State.UNKNOWN
+    # A retry or bind around the agent shields it from the chain's config.
+    bare = chained is not None and set(names[:chained]) <= {"with_config"}
+    if bare or "batch" in call.method or call.method in ("astream_events", "astream_log") or "with_fallbacks" in names:
+        if on_agent is None or unsure or _is_core_default(on_agent):
+            return Steps.LIBRARY
+        return Steps.LOST
+    if on_agent is not None:
+        return Steps.SET
+    if unsure:
+        return Steps.UNKNOWN
+    assert call.target.origin is not None
+    if "with_retry" in names and attr_name(call.target.origin) != "create_agent":
+        return Steps.LIBRARY  # create_agent sets its own limit, which survives a retry wrapper
+    return Steps.MISSING
+
+
+def _is_core_default(layer: ast.Call) -> bool:
+    return any(isinstance(n, ast.Constant) and n.value == 25 for n in ast.walk(layer))
+
+
+class Stops(Enum):
+    YES, MAYBE, ONLY_REFUSES, NO = range(4)
+
+
+def _middleware_stops(module: Module, middleware: ast.expr | None) -> Stops:
+    """Whether middleware ends a run that goes on too long."""
+    results = {_stops(item) for item in _middleware_items(module, middleware)}
+    return min(results, key=lambda r: r.value, default=Stops.NO)
+
+
+def _middleware_items(module: Module, node: ast.AST | None, depth: int = 3):
+    """The middleware in a list, following local names. None stands for one that is out of sight."""
+    pending = [(node, depth)] if node is not None else []
+    while pending:
+        node, depth = pending.pop()
+        if isinstance(node, (ast.List, ast.Tuple)):
+            pending += [(item, depth) for item in reversed(node.elts)]
+        elif isinstance(node, ast.Starred):
+            pending.append((node.value, depth))
+        elif isinstance(node, ast.BinOp):
+            pending += [(node.right, depth), (node.left, depth)]
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            values = module.lookup(node) if depth else []
+            if values:
+                pending.append((values[-1], depth - 1))
+            else:
+                yield None
+        else:
+            yield node if isinstance(node, ast.Call) else None
+
+
+def _stops(item: ast.Call | None) -> Stops:
+    if item is None:
+        return Stops.MAYBE
+    name = attr_name(item)
+    if name == "ModelCallLimitMiddleware":
+        return Stops.YES
+    if name != "ToolCallLimitMiddleware":
+        return Stops.NO if name[:1].isupper() else Stops.MAYBE  # a function may return anything
+    behaviour = keyword(item, "exit_behavior")
+    if behaviour is None:
+        return Stops.MAYBE if setting(item, ("exit_behavior",)) is State.UNKNOWN else Stops.ONLY_REFUSES
+    if not isinstance(behaviour, ast.Constant):
+        return Stops.MAYBE
+    if behaviour.value not in ("end", "error"):
+        return Stops.ONLY_REFUSES
+    # A limit on one named tool leaves the agent free to loop with the others.
+    return Stops.YES if setting(item, ("tool_name",)) in (State.MISSING, State.NONE) else Stops.MAYBE
+
+
+_NO_PRACTICAL_LIMIT = "about 10,000 steps (LangChain 1.7.1, LangGraph 1.3.6), which is no practical limit."
+
+
+def _run_by_executor(project: Project) -> set[ast.Call]:
+    """Agents given to an AgentExecutor. It runs them one step at a time, so its own limit counts."""
+    given = set()
+    for executor in project.agents:
+        if executor.api == "executor" and executor.origin is not None and executor.module is not None:
+            agent = keyword(executor.origin, "agent") or next(iter(executor.origin.args), None)
+            target = project.resolve(executor.module, agent) if agent is not None else None
+            if target is not None and target.origin is not None:
+                given.add(target.origin)
+    return given
+
+
+def check_step_limits(project: Project, values: Values) -> list[Finding]:
+    findings = []
+    users = _calls_by_origin(project)
+    stepped = _run_by_executor(project)
+    for agent in project.agents:
+        assert agent.origin is not None and agent.module is not None
+        node, module = agent.origin, agent.module
+        if agent.api == "executor":
+            unlimited = setting(node, ("max_iterations",)) is State.NONE
+            if unlimited and setting(node, ("max_execution_time",)) in (State.MISSING, State.NONE):
+                findings.append(Finding(
+                    8, "high", module.rel, node.lineno,
+                    "max_iterations=None removes the agent's step limit, and no time limit replaces it.",
+                    "Set max_iterations to a small number, such as 10.",
+                ))
+            continue
+        if node in stepped and not users[node]:
+            continue
+        stops = _middleware_stops(module, keyword(node, "middleware"))
+        if stops is Stops.YES:
+            continue
+        runs = [(call, _step_limit(values, call)) for call in users[node]]
+        for call, steps in runs:
+            if steps is Steps.LOST:
+                findings.append(Finding(
+                    8, "low", call.module.rel, call.node.lineno,
+                    "The step limit set with with_config on this agent is not used here. In a batch, a chain, "
+                    "fallbacks, astream_events or astream_log, LangChain's default of 25 steps replaces it "
+                    "(langchain-core 1.9.6).",
+                    'Pass config={"recursion_limit": ...} in this call, or call with_config on the whole chain.',
+                ))
+        kinds = {steps for _, steps in runs}
+        if runs and not kinds & {Steps.MISSING, Steps.UNKNOWN}:
+            continue
+        fix = 'Pass config={"recursion_limit": 25} when running it, or add ModelCallLimitMiddleware(run_limit=10).'
+        if agent.api == "graph":
+            text = "No step limit is set for this graph. If it can loop, LangGraph's default allows about 10,000 steps (1.3.6)."
+        elif stops is Stops.ONLY_REFUSES:
+            text = (
+                'ToolCallLimitMiddleware does not stop this agent. With exit_behavior="continue", the default, it '
+                "only refuses more tool calls, and the agent can go on for " + _NO_PRACTICAL_LIMIT
+            )
+            fix = 'Set exit_behavior="end" on ToolCallLimitMiddleware, or add ModelCallLimitMiddleware(run_limit=10).'
+        else:
+            text = "No step limit is set for this agent. When run directly, it is allowed " + _NO_PRACTICAL_LIMIT
+        findings.append(Finding(
+            8, "medium" if agent.api == "graph" else "high", module.rel, node.lineno, text, fix,
+            agent.api == "graph" or not runs or Steps.UNKNOWN in kinds or stops is Stops.MAYBE,
+        ))
+    return findings + _check_hand_written_loops(project, values)
+
+
+# Kinds of call that answer nothing an agent could act on, such as making an image or an embedding.
+_NOT_AGENTS = {"image", "audio", "embeddings", "moderation", "video"}
+
+
+def _check_hand_written_loops(project: Project, values: Values) -> list[Finding]:
+    findings = []
+    loops: dict[Loop, tuple[Module, list[ast.Call], bool]] = {}  # with the calls that ask the AI, and any doubt
+    followed: set[ast.AST] = set()  # functions whose callers have been looked at
+    for call in project.calls:
+        if call.kind in _NOT_AGENTS or call.target.kind == "embeddings":
+            continue
+        nodes = [(call.module, call.node, True)]
+        function = call.module.function(call.node)
+        if function is not None and function not in followed:
+            followed.add(function)
+            calls = values.calls_of(function, decorated=True)
+            if calls is not None:
+                nodes += [(m, c, True) for m, c in calls.known] + [(m, c, False) for m, c in calls.possible]
+        for module, node, sure in nodes:
+            for parent in module.ancestors(node):
+                if is_endless(module, parent):
+                    _, asks, known = loops.get(parent, (module, [], False))
+                    asks.append(node)
+                    loops[parent] = module, asks, known or sure
+                if isinstance(parent, FUNCTIONS):
+                    break
+    for loop, (module, asks, sure) in loops.items():
+        inside = list(ast.walk(loop))
+        tools = any(
+            (isinstance(n, ast.Attribute) and n.attr in ("tool_calls", "function_call"))
+            or (isinstance(n, ast.keyword) and n.arg == "tools")
+            for n in inside
+        )
+        ends = loop_ends(project, module, loop, tools, asks)
+        if ends is Ends.YES:
+            continue
+        text = "This loop keeps calling the AI, and no maximum number of turns was found."
+        if ends is Ends.MAYBE:
+            text = "This loop keeps calling the AI. It has a counter or a wait, but nothing that clearly limits every turn."
+        test = loop_test(loop)
+        endless = isinstance(test, ast.Constant) and bool(test.value)
+        findings.append(Finding(
+            8, "high" if tools else "medium", module.rel, loop.lineno,
+            text,
+            "Replace it with a bounded loop, such as for step in range(10), and handle running out of steps.",
+            ends is Ends.MAYBE or not (tools and endless and sure),
+        ))
+    return findings

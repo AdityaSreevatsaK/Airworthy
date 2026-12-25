@@ -1,0 +1,215 @@
+# Airworthy
+
+Airworthy reads the code of a Python GenAI app, looks for ten missing production safeguards,
+grades the app from A to F and proposes fixes. It works offline, uses no AI and never runs the
+code it scans.
+
+It supports the OpenAI SDK, the Groq SDK and LangChain (including LangGraph agents).
+
+> **Early version.** Commit or back up your project before you run `airworthy fix`. Review each
+> change, and run your own tests afterwards. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+
+## Setup
+
+Needs Python 3.10 or later.
+
+```
+python -m venv .venv
+source .venv/Scripts/activate        # Git Bash. PowerShell: .venv\Scripts\Activate.ps1
+pip install -e .                     # the tool
+pip install -e ".[dev]"              # also needed for the demo and the tests
+```
+
+## Use
+
+```
+airworthy scan PATH                  # terminal summary and an HTML report
+airworthy scan PATH -o report.html   # choose where the report goes
+airworthy fix PATH                   # review fixes one at a time
+airworthy fix PATH --only timeout --timeout 20
+airworthy fix PATH --only tokens --max-tokens 1500
+```
+
+The report is written to `airworthy-report.html` in the current folder unless you choose another
+place. An existing file is replaced only if it is an earlier Airworthy report.
+
+## Demo script
+
+The sample app, `examples/messy_app`, is a small support helper for an invented bookshop. Its
+customers are made up and its key is fake. Work on a copy so the original stays messy. Delete the
+`demo` folder first if you have run this before.
+
+```
+mkdir demo
+cp -r examples/messy_app demo/messy_app
+```
+
+1. **It works, so what is wrong?** Run it with a fake AI: no network, no key.
+   `python examples/run_with_fake_ai.py demo/messy_app`
+2. **Scan it.** Open `demo/before.html` and start with the grade and the biggest risks.
+   `airworthy scan demo/messy_app -o demo/before.html`
+3. **Fix it.** Answer `y` to accept each change, or press Enter to decline.
+   `airworthy fix demo/messy_app`
+4. **It still works, and now each AI call leaves a record** without prompt or answer text.
+   `python examples/run_with_fake_ai.py demo/messy_app`
+5. **Errors stay private too.** Every request now fails with a message that repeats the prompt.
+   The app stops, because one call has no error handling (rule 2), but the `ai_call` records hold
+   only the error type and status.
+   `python examples/run_with_fake_ai.py demo/messy_app --fail`
+6. **Scan again.** The grade goes from F to D. It cannot go higher while the key is in the code.
+   `airworthy scan demo/messy_app -o demo/after.html`
+7. **Compare with a well-built app**, which gets an A.
+   `airworthy scan examples/tidy_app -o demo/tidy.html`
+
+## The ten rules
+
+| # | Rule | Severity | Automatic fix |
+|---|---|---|---|
+| 1 | No explicit timeout | High for LangChain or `timeout=None`, medium for OpenAI, low for Groq | Yes |
+| 2 | Failed AI calls not handled | High, or medium if errors are silently ignored | |
+| 3 | No limit on answer length | Medium | Yes |
+| 4 | AI call not logged | Medium | Yes |
+| 5 | Secret written in code | Critical | |
+| 6 | Prompts scattered through the code | Low | |
+| 7 | Model name repeated across files | Low | |
+| 8 | Agent loop with no step limit | High or medium, low if a limit is set but not used | |
+| 9 | Possible personal data in prompts or logs | Medium, always "possible" | |
+| 10 | No tests of answer quality | Medium | |
+
+Findings that cannot be settled by reading the code are marked "possible". This includes a missing
+timeout on a client that no call could be linked to, and a setting whose default is `None` in a
+settings class. Severities for rules 1 and 8 follow each library's real defaults, listed with versions in
+[docs/library-defaults.md](docs/library-defaults.md).
+
+- **Rule 1:** a limit set around an async call, such as `asyncio.wait_for` or `asyncio.timeout`,
+  counts as a timeout.
+- **Rule 2:** catching an error, logging it and raising it again counts as handled, unless every
+  caller can be seen and none of them catches it. Raising it again without logging it does not
+  count. For streamed answers, the place where the stream is read is checked too, because errors can
+  occur part-way through.
+- **Rule 5:** only complete, random-looking keys in known formats are confirmed. Everything else is
+  "possible". Placeholders, such as `api_key="ollama"` for a local server, are not reported.
+- **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
+  is reported but not shown.
+
+### Could not be checked
+
+Sometimes a setting is out of sight: the client is passed in as a parameter, comes from another
+package, or gets its options through `**options`. Sometimes a whole AI call cannot be followed, so
+its error handling and logging are out of sight too. Airworthy does not call that a gap, because the
+safeguard may well be there. It lists each one under "Could not be checked" in both reports, and
+limits the grade to B, because it is not a clean result either. A client created in another file of
+the project is followed.
+
+### Tests, links and skipped folders
+
+- Everything in a `test` or `tests` folder counts as a test, and so does `conftest.py`. Files named
+  like `test_x.py`, `x_test.py` or `eval_x.py`, and files in an `evals` or `evaluation` folder,
+  count only if they contain an `assert`, a `test_` function or a test library.
+- Tests are checked only for secrets. The report names those that make AI calls. To check one as
+  part of the app, scan that file by itself.
+- Links to files and folders are not followed. The report names them, and any skipped folders, such
+  as `.venv` and `build`.
+
+## How the grade works
+
+Each app starts at 100 and loses points for every finding:
+
+- Critical 20, high 10, medium 5, low 2. A "possible" finding costs half.
+- One rule can cost at most twice its most expensive finding, so one repeated issue does not
+  decide the grade.
+- **A** is 95 or more, **B** 80, **C** 65, **D** 40 and **F** below 40.
+- A confirmed key in the code limits the grade to D, however many other fixes are made.
+- Any other high or critical finding, even a possible one, limits the grade to B.
+- Settings and safeguards that could not be checked cost no points, but limit the grade to B, and
+  the verdict says so if the app would otherwise have had an A.
+- If any file or folder could not be read, the grade is limited to C and the report says so.
+- If no supported AI calls were found, the app is not graded.
+
+The weights are a judgement, not a measurement. Use the grade to start a conversation and compare
+an app with its own earlier scans, not to rank teams.
+
+## What the fixes do
+
+Each change is shown as a diff and applied only if you answer `y`. No answer means no change.
+Comments, formatting, encoding and line endings are kept, and a file that changed after the scan is
+not overwritten. A change is refused if the result would not compile.
+
+Diffs hide likely secrets and personal data. A change inside hidden text is refused.
+
+- **Timeout:** 60 seconds, or 30 for Groq. By default, the libraries retry twice, so the longest
+  wait is about three times that. Reasoning models and long answers may need more; use `--timeout`
+  to change it.
+- **Answer length:** 2,048 tokens, 8,192 for known reasoning models and 4,096 if the model is not
+  recognised. These are starting points. Too tight a limit cuts answers off, and a reasoning model
+  can spend the whole limit thinking and return an empty answer.
+- **Logging:** copies one file, `airworthy_log.py`, into the app and passes AI calls through it. It
+  needs only the standard library, so the app does not depend on Airworthy. It records model, time
+  taken, tokens, error type and status code. It does not record prompts, answers or error messages,
+  which can repeat a prompt or key. Records go to the `airworthy.calls` logger, or to stderr while
+  the app has no logging set up. If the app has already loaded LangChain, its own usage counter
+  gives the tokens used inside chains and agents. The file never imports LangChain itself.
+
+If a file may be run as a script or imported from a package, the import is added twice, inside `try`
+and `except ImportError`, so that it works both ways.
+
+These are listed for you to change by hand:
+
+- streaming calls and batches, although their client can still be given a timeout
+- clients that cannot be traced, or that may be either sync or async
+- token limits for Azure or custom servers
+- files whose import layout is unclear.
+
+Read-only files, files in an encoding that cannot be written back exactly, and files with more than
+about 300 levels of nesting (such as 300 strings joined with `+`) are left alone. At about 3,000
+joined strings, a file cannot be scanned either, and is listed as not read.
+
+## Limitations
+
+- It reads code; it does not observe the app. A good grade means these ten gaps were not found. It
+  does not show that the app is secure, accurate or compliant.
+- Only Python files are read. Keys in `.env`, notebooks, YAML or version history are not found, and
+  settings made in gateways, proxies or environment variables are not seen.
+- Only the OpenAI SDK, Groq SDK and LangChain are recognised. Calls through other libraries are not
+  mentioned, even in an app that also uses a supported one. The report lists files that import a
+  supported library but show no call that could be followed.
+- `**options` and clients passed in as parameters are listed as "could not be checked", even if the
+  code that supplies them is in the same project. A call that takes `**options` may also turn
+  streaming on without this being seen.
+- Error handling is traced through callers, and for coroutines, tasks and LangChain streams to the
+  place where they are awaited or read. A method call counts only if the object can be traced to its
+  class. Otherwise the finding is marked "possible". Framework-level handlers, such as web
+  middleware, are not seen, so check findings marked "possible".
+- Any log line in the function that makes a call, or in a decorator from the same project, counts as
+  logging, even if it records little. So does any LangChain callback.
+- Personal data is guessed from names such as `email` and from email addresses in text. It will miss
+  some cases and flag some harmless ones.
+- Secrets are matched by known key formats, by names such as `api_key`, after the word "Bearer" and
+  in addresses such as `postgres://user:password@host`. Others can be missed, and can then show in a
+  diff, so check any output before you share it.
+- A test that calls an AI function and checks the result counts as an answer test. Whether it is a
+  good one is for you to judge.
+- Large apps are not scored relative to their size.
+- Library defaults were checked for one set of versions. Older versions may differ.
+
+## Development
+
+`python -m pytest` runs the tests. Source is in `src/airworthy`:
+
+- `source.py` reads the files, and `analysis.py` finds AI calls. `later.py` follows coroutines and
+  streams to where they are awaited or read.
+- `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
+  settings, `deadlines.py` for limits set around a call and `loops.py` for agent loops.
+- `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
+  score.
+- `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.
+
+## Related work
+
+- [production-ai-readiness](https://github.com/uzairkhatri/production-ai-readiness): production
+  readiness for AI applications.
+- [Semgrep](https://semgrep.dev): a static analysis tool with AI best-practice rules.
+- [ShipReady](https://github.com/TalhaJadoon123/shipready): readiness checks before shipping.
+- SpecDetect4LLM: research on detecting code smells in applications that use LLMs
+  ([arXiv 2512.18020](https://arxiv.org/abs/2512.18020),
+  [arXiv 2605.22976](https://arxiv.org/abs/2605.22976)).

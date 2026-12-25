@@ -1,0 +1,108 @@
+# Known issues and status
+
+Last updated 25 December 2026.
+
+**Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
+the tidy app). All 480 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
+set described below.
+
+Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
+the project's own tests afterwards.
+
+The faults listed here before, which included fixes that broke apps and scans that hung, have been
+fixed. The items below are still open. The independent test cases are kept outside this
+repository.
+
+## Fixes
+
+- **Files loaded by path:** where `fix` adds the logging import inside `try` and
+  `except ImportError`, it fails if the file is loaded by its path (`spec_from_file_location`) and
+  its folder is not importable.
+- **Older logging file:** `airworthy_log.py` from another version of Airworthy is not updated. `fix`
+  says how to do it by hand.
+- **Logging set up late:** `dictConfig` or `fileConfig` turns the `airworthy.calls` logger off if it
+  runs after `airworthy_log` is imported. Pass `disable_existing_loggers=False` to keep the records.
+- **Temporary copy left behind:** if another program holds the temporary file for longer than about
+  half a second, the change is not made and a `.airworthy-*.tmp` copy of the source stays in the
+  folder. Delete it by hand.
+- **New error after a token limit:** `chat.completions.parse` raises `LengthFinishReasonError` when
+  an answer is cut off, and `except APIError` does not catch it. This was seen in the library's
+  source, not in a real call.
+- **Answer text in a log:** a custom LangChain integration that puts text without spaces, such as a
+  one-word answer, in `response_metadata["model_name"]` has it logged as the model name.
+
+## Secrets and personal data in output
+
+Check any output before you share it. These can still be shown:
+
+- in the diffs from `fix`, a secret with no telling name, known key format or context
+- in the diffs from `fix`, a person's name that is part of a variable name or key
+- a short random string used as a model name: about 12% of those with 8 characters and under 1% of
+  those with 20
+- short or ordinary-word parts of a secret that is joined from constants in several files
+- in file and folder names, a phone number that does not start with `+` and a country code.
+
+## Findings that are missed or wrong
+
+AI calls:
+
+- Calls through libraries that are not supported, such as `anthropic` or `litellm`, are not
+  mentioned if the app also uses a supported one.
+- App code in a file with a test-like name, such as `test_drive.py`, is treated as a test if it
+  contains an `assert`. The report names the file if it makes AI calls.
+- A call made by handing the method to a helper, as in
+  `helper(client.chat.completions.create, ...)`, is not checked. It is listed as "could not be
+  checked".
+- Files ending in `.PY` or `.pyw` are ignored without a note.
+- `batch_as_completed`, `abatch_as_completed`, `stream_events` and `astream_log` on LangChain models
+  are neither checked nor listed.
+- A client created in a base class is not followed from its subclass. It is listed as "could not be
+  checked". If the subclass is in another file, a LangChain model's calls can be missed completely.
+- With an annotated parameter, `client or OpenAI(timeout=20)` is also listed as "could not be
+  checked".
+- LangGraph graphs built in one chain, as in `StateGraph(...).add_node(...).compile()`, are not
+  recognised, so a missing step limit is not reported.
+- In a file that imports `openai`, a database call such as `survey.responses.create(...)` is taken
+  for an AI call.
+- LangChain tools, such as `TavilySearch(...).invoke(q)`, are listed as AI calls that could not be
+  checked.
+- An agent that uses another provider's model, as in `create_agent("claude-sonnet-4-5", ...)`, is
+  checked, but nothing says that its timeout and answer length limit were not.
+
+Rules:
+
+- **Timeouts (1):** `future.result(timeout=...)` is not recognised as a limit, so a missing timeout
+  is still reported.
+- **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
+  "possible" even if their errors are handled. Context managers from other packages are assumed not
+  to catch errors.
+- **Logging (4):** any LangChain callback counts as logging, even one that only prints.
+  `logger.warn(...)` does not count.
+- **Secrets (5):**
+  - A key in a plain name such as `KEY` is missed if the name is assigned twice or the key is read
+    from a dictionary, unless it has a known format.
+  - About 1 to 4% of random GitLab, Slack and Stripe keys are not reported.
+  - A plain word in a dictionary, as in `{"password": "sunshine"}`, is taken for a label.
+- **Model names (7):** a name passed as an argument to the project's own functions is not followed.
+- **Agent loops (8):** functions that call themselves are not checked.
+- **Personal data (9):** streamed chunks, printed answers and text rewritten by another function are
+  not followed.
+- **Answer tests (10):** tests that go through a web endpoint are not recognised, so the finding
+  stays, marked "possible".
+
+## One unexplained crash
+
+On 24 December 2026, during an acceptance run under heavy load, the fixed demo app printed all the
+right output, and then Python ended with a memory access error (0xC0000005) while closing. It did
+not happen again in 426 repeat runs: 212 of the fixed app and 214 of the original. The cause is
+unknown.
+
+## Not checked
+
+- Real AI calls.
+- macOS, Linux, and Python versions other than 3.12.
+- The HTML report's appearance in a browser.
+- Real symbolic links. Windows junctions were checked.
+- The `langchain-classic` package, including `AgentExecutor`'s default step limit.
+- LangChain versions other than the one listed in
+  [docs/library-defaults.md](docs/library-defaults.md).
