@@ -135,7 +135,8 @@ acceptance set. These have not been checked:
 
 - Real AI calls.
 - macOS, and Python versions other than 3.11 and 3.12.
-- The HTML report's appearance in a browser.
+- The HTML report's appearance in browsers other than Microsoft Edge. It was checked in Edge at
+  desktop and phone widths on 25 December 2026.
 - Real symbolic links. Windows junctions were checked.
 - The `langchain-classic` package, including `AgentExecutor`'s default step limit.
 - LangChain versions other than the one listed in
