@@ -94,7 +94,11 @@ Rules:
   - A key in a plain name such as `KEY` is missed if the name is assigned twice or the key is read
     from a dictionary, unless it has a known format.
   - About 1 to 4% of random GitLab, Slack and Stripe keys are not reported.
-  - A plain word in a dictionary, as in `{"password": "sunshine"}`, is taken for a label.
+  - A plain word in a dictionary, as in `{"password": "sunshine"}`, is taken for a label. So is text
+    that is only a setting's name, as in `("OPENAI_API_KEY=", "GROQ_API_KEY=")`. Such a label may
+    still be hidden in output.
+  - A key that stands after its label in a list, as in `["OPENAI_API_KEY=", "..."]`, or in the same
+    text, as in `"OPENAI_API_KEY=..."`, is reported only if it has a known format.
 - **Model names (7):** a name passed as an argument to the project's own functions is not followed.
   For models of other providers, only names given as `model`, `model_name` or `model_id` count.
 - **Agent loops (8):** functions that call themselves are not checked. A LangGraph graph that cannot
@@ -106,8 +110,12 @@ Rules:
 - **Personal data (9):** streamed chunks, printed answers and text rewritten by another function are
   not followed.
 - **Answer tests (10):** tests that go through a web endpoint are not recognised, so the finding
-  stays, marked "possible". If no AI call in the project could be followed, this rule is skipped, and
-  the report does not say so.
+  stays, marked "possible". Tests are matched to the project's AI functions by name alone. If one is
+  called `generate`, a test that checks another `generate`, such as a method of an unrelated object
+  or another function in the project, counts too, and the finding is missed. So does a test of a mock
+  set up only through text, as in `provider="mock"`. If no AI call in the project could be followed,
+  this rule is skipped. The HTML report then marks it "Not checked", but the terminal summary does
+  not mention it.
 
 ## One unexplained crash
 
