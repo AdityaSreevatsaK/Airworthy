@@ -3,7 +3,7 @@
 Last updated 25 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app). All 532 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
+the tidy app). All 541 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
 set described below.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
