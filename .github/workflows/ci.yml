@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       # This repository uses SHA-256 commit ids. Checkout runs a plain `git init`, which would create a
       # SHA-1 repository that cannot fetch them.

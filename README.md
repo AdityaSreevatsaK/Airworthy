@@ -11,7 +11,7 @@ It supports the OpenAI SDK, the Groq SDK and LangChain (including LangGraph agen
 
 ## Setup
 
-Needs Python 3.10 or later.
+Needs Python 3.11 or later.
 
 ```
 python -m venv .venv
