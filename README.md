@@ -88,8 +88,7 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
 - **Rule 2:** catching an error, logging it and raising it again counts as handled, unless every
   caller can be seen and none of them catches it. Raising it again without logging it does not
   count. For streamed answers, the place where the stream is read is checked too, because errors can
-  occur part-way through. A run of a LangGraph graph is not reported if its nodes can be seen to
-  catch every failure of their AI calls.
+  occur part-way through.
 - **Rule 5:** only complete, random-looking keys in known formats are confirmed. Everything else is
   "possible". Placeholders, such as `api_key="ollama"` for a local server, are not reported.
 - **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
@@ -100,7 +99,9 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
   - no edge is added under a condition, and every destination is written out where the edge is added,
     or returned as plain text by a path function in the same file
   - every node is a lambda or an undecorated function of the project, and returns only a dictionary
-    or plain value written in place, so it cannot return a `Command`.
+    or plain value written in place, so it cannot return a `Command`
+  - the app does not call `invoke`, `stream` or similar on an object from a package that Airworthy does
+    not know, because that may be a graph that chooses where the outer one goes next.
 
 ### Supported LangChain models
 
@@ -208,8 +209,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   defines it and it plainly runs the function and returns its result. Framework-level handlers, such
   as web middleware, are not seen, so check findings marked "possible".
 - Any log line in the function that makes a call, or in a decorator from the same project, counts as
-  logging, even if it records little. So does any LangChain callback. For a run of a LangGraph graph,
-  logging in every node that calls the AI counts too, if all the code behind the nodes can be seen.
+  logging, even if it records little. So does any LangChain callback.
 - Personal data is guessed from names such as `email` and from email addresses in text. It will miss
   some cases and flag some harmless ones.
 - Secrets are matched by known key formats, by names such as `api_key`, after the word "Bearer" and

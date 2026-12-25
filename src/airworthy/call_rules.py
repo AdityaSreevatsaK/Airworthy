@@ -58,12 +58,11 @@ def span(module: Module, node: ast.expr) -> tuple[tuple[int, int], tuple[int, in
 
 def check_calls(project: Project, options: FixOptions) -> tuple[list[Finding], list[Unchecked]]:
     values = Values(project)
-    graphs = Graphs(project, is_log_call)
     timeouts, unknown_timeouts = check_timeouts(project, options, values)
     tokens, unknown_tokens = check_tokens(project, options, values)
     findings = [
-        *timeouts, *check_failures(project, values, graphs), *tokens, *check_logging(project, values, graphs),
-        *check_step_limits(project, values, graphs),
+        *timeouts, *check_failures(project, values), *tokens, *check_logging(project, values),
+        *check_step_limits(project, values),
     ]
     return findings, unknown_timeouts + unknown_tokens
 
@@ -805,7 +804,7 @@ def _raised_again_here(module: Module, node: ast.AST) -> bool:
     return False
 
 
-def check_failures(project: Project, values: Values, graphs: Graphs) -> list[Finding]:
+def check_failures(project: Project, values: Values) -> list[Finding]:
     findings = []
     fix = (
         "Catch the library's base error (openai.APIError, groq.APIError), or the errors your "
@@ -845,8 +844,6 @@ def check_failures(project: Project, values: Values, graphs: Graphs) -> list[Fin
                     2, "high", call.module.rel, call.node.lineno, text, stream_fix,
                     possible or not call.visibly_streams,
                 ))
-            continue
-        if result != Handling.SWALLOWED and graphs.handles(call):
             continue
         message = messages[result]
         if result in (Handling.UNKNOWN, Handling.NO) and _raised_again_here(call.module, call.node):
@@ -1198,7 +1195,7 @@ def _config_entries(module: Module, config: ast.AST) -> Iterator[tuple[Module, a
         yield None
 
 
-def check_logging(project: Project, values: Values, graphs: Graphs) -> list[Finding]:
+def check_logging(project: Project, values: Values) -> list[Finding]:
     findings = []
     traced = any(
         v.split(".")[0] in _TRACING for m in project.app_modules for v in m.imports.values()
@@ -1216,7 +1213,7 @@ def check_logging(project: Project, values: Values, graphs: Graphs) -> list[Find
             logged[place] = _logs_around(project, *place, module_logs[module].get(place[1], []))
         on_success, on_failure = logged[place]
         callbacks = _callbacks(values, call) if not on_success else State.MISSING
-        if on_success or callbacks is State.SET or graphs.logs(call):
+        if on_success or callbacks is State.SET:
             continue
         elsewhere = bool(module_logs[module])
         if on_failure:
@@ -1383,8 +1380,9 @@ def _run_by_executor(project: Project) -> set[ast.Call]:
     return given
 
 
-def check_step_limits(project: Project, values: Values, graphs: Graphs) -> list[Finding]:
+def check_step_limits(project: Project, values: Values) -> list[Finding]:
     findings = []
+    graphs = Graphs(project)
     users = _calls_by_origin(project)
     stepped = _run_by_executor(project)
     for agent in project.agents:

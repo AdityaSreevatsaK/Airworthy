@@ -1941,7 +1941,7 @@ class Project:
             keys.append(holder.slice)
             holder = holder.value
         if isinstance(holder, (ast.Name, ast.Attribute)):
-            behind = self.bindings_behind(module, holder)
+            behind = self._bindings_behind(module, holder)
             name = _last_name(holder)
             if len(behind) != 1 or module.partly_hidden(holder) or name in module.refilled | behind[0].module.refilled:
                 return None
@@ -1972,7 +1972,7 @@ class Project:
         """What a list or dictionary holds, as far as the code shows. With a target, it holds a model or chain."""
         seen = True
         if isinstance(value, (ast.Name, ast.Attribute)):
-            bindings = self.bindings_behind(module, value)
+            bindings = self._bindings_behind(module, value)
             seen = bool(bindings) and _last_name(value) not in module.refilled
             found = [ask(self._contents_given, binding) for binding in bindings]
         elif isinstance(value, ast.Starred):
@@ -1989,7 +1989,7 @@ class Project:
     def _contents_given(self, ask: _Ask, binding: Binding) -> _Found:
         return _together([ask(self._contents, binding.module, value) for value in binding.values])
 
-    def bindings_behind(self, module: Module, expr: ast.AST) -> list[Binding]:
+    def _bindings_behind(self, module: Module, expr: ast.AST) -> list[Binding]:
         """Where a name gets its values, including from another file or a base class."""
         owner = module.owner(expr)
         found = [module.binding(expr), *(self._imported_binding(module, origin) for origin in module.origins(expr))]
@@ -2042,10 +2042,6 @@ class Project:
         A function that only has the same name is not enough: an edit based on it could break the app.
         """
         return self._find(module, expr)
-
-    def find_class(self, module: Module, expr: ast.AST) -> tuple[Module, ast.AST] | None:
-        """The same, for a class of the project."""
-        return self._find(module, expr, classes=True)
 
     def _find(self, module: Module, expr: ast.AST, classes: bool = False) -> tuple[Module, ast.AST] | None:
         """The same, for a function or a class."""

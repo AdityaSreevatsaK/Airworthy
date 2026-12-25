@@ -679,125 +679,90 @@ def test_agent_step_limits(tmp_path, expected, code):
 GRAPH = SAFE + """from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command
-class Unavailable(Exception): pass
-def ask(s):
-    try: r = llm.invoke(s['q'])
-    except Exception: return {'a': 'sorry'}
-    logging.info('answered')
-    return {'a': r.content}
+def ask(s): return {'a': llm.invoke(s['q'])}
 def other(s): return {'n': 1}
 g = StateGraph(dict)
 g.add_node('ask', ask)
 """
-BUILD = "graph = g.compile()\n"
+BUILD = "graph = g.compile()\ngraph.invoke(q)\n"
 
 
-def judge_graph(folder, rule, code):
-    """What one rule says about the graph itself, and not about the calls in its nodes."""
+def judge_graph(folder, code):
+    """What the step limit rule says about a graph. Text after `--- name` goes in another file."""
     app, *files = re.split(r"^--- (\S+)\n", code, flags=re.MULTILINE)
     for name, text in zip(files[::2], files[1::2]):
         (folder / name).write_text(text, encoding="utf-8")
-    app = app.rstrip("\n") + "\n"
-    code = GRAPH + app + ("" if "g.compile()" in app else BUILD)
-    code += "" if "graph.invoke" in app else "graph.invoke(q)\n"
-    (folder / "app.py").write_text(code, encoding="utf-8")
+    (folder / "app.py").write_text(GRAPH + app.rstrip() + "\n" + ("" if BUILD in app else BUILD), encoding="utf-8")
     result = scan(folder)
     assert not result.unread
-    line = code[:code.index("graph.invoke(" if rule != 8 else "g.compile(")].count("\n") + 1
-    return [f for f in result.findings if f.rule_id == rule and f.file == "app.py" and f.line == line]
+    return [f for f in result.findings if f.rule_id == 8]
 
 
 @pytest.mark.parametrize("expected, code", cases("""
-#: ok:8 straight line
+#: ok straight line
 g.add_edge(START, 'ask').add_edge('ask', END)
-#: possible:8 an edge leads back
+#: loop an edge leads back
 g.add_node('other', other).add_edge('ask', 'other').add_edge('other', 'ask')
-#: ok:8 path map leads forward
+#: possible an edge leads back after waiting for another node
+g.add_node('other', other).add_edge(['ask', 'other'], 'last').add_edge('last', 'other')
+#: ok path map leads forward
 g.add_conditional_edges('ask', lambda s: s['kind'], {'a': 'other', 'b': END})
-#: possible:8 path map leads back
+#: loop path map leads back
 g.add_conditional_edges('ask', lambda s: s['ok'], {True: END, False: 'ask'})
-#: ok:8 the path function returns only names
+#: possible path map leads back but the path function does not
+g.add_conditional_edges('ask', lambda s: END, ['ask', END])
+#: ok the path function returns only names
 def route(s): return 'other' if s else END
 g.add_conditional_edges('ask', route)
-#: ok:8 edges added in a loop
+#: ok edges added in a loop
 for name, after in [('ask', 'other'), ('other', END)]: g.add_edge(name, after)
-#: ok:8 tools that return text
+#: ok tools that return text
 def look(q): return f'{q}'
 g.add_node('tools', ToolNode([look])).add_conditional_edges('ask', tools_condition).add_edge('tools', END)
-#: ok:2 the node catches everything
-#: possible:2 the node catches nothing
-def bad(s): return {'a': llm.invoke(s)}
-g.add_node('bad', bad)
-#: ok:2 its own error is caught around the run
-def convert(s):
-    try: return {'a': llm.invoke(s)}
-    except Exception as error: raise Unavailable() from error
-g.add_node('convert', convert)
-graph = g.compile()
-try: graph.invoke(q)
-except Unavailable: print('sorry')
-#: possible:2 its own error is not caught
-def convert(s):
-    try: return {'a': llm.invoke(s)}
-    except Exception as error: raise Unavailable() from error
-g.add_node('convert', convert)
-#: ok:4 the node logs
-#: possible:4 the node logs failures only
-def bad(s):
-    try: return {'a': llm.invoke(s)}
-    except Exception: logging.exception('failed')
-g.add_node('bad', bad)
 """))
-def test_a_graph_in_plain_sight_is_reported_only_for_its_gaps(tmp_path, expected, code):
-    answer, rule = expected.split(":")
-    found = judge_graph(tmp_path, int(rule), code)
-    assert [f.possible for f in found] == ([] if answer == "ok" else [True])
+def test_a_graph_is_reported_unless_it_plainly_cannot_loop(tmp_path, expected, code):
+    found = judge_graph(tmp_path, code)
+    answers = ["loop" if "lead back" in f.message else "possible" for f in found]
+    assert answers == ([] if expected == "ok" else [expected]) and all(f.possible for f in found)
 
 
-@pytest.mark.parametrize("rule, code", [
+@pytest.mark.parametrize("code", [
     # Loops that depend on something other than what is written where the edge is added.
-    (8, "EXITS = ('other', END)\ng.add_conditional_edges('ask', lambda s: s['n'], EXITS)\n"),
-    (8, "g.add_conditional_edges('ask', lambda s: s['n'], {})\n"),
-    (8, "from routes import EXITS\ng.add_conditional_edges('ask', lambda s: s['n'], EXITS)\n"
-        "--- routes.py\nEXITS = ['other']\nmore = EXITS\nmore.append('ask')\n"),
-    (8, "def link(a, b): g.add_edge(a, b)\nlink('ask', 'other')\nconnect = link\nconnect('other', 'ask')\n"),
-    (8, "g.add_edge('ask', 'other')\n--- plugin.py\nfrom app import g as base\nbase.add_edge('other', 'ask')\n"),
-    (8, "from tools import TOOLS\ng.add_node('tools', ToolNode(TOOLS)).add_edge('ask', 'tools')\n"
-        "--- tools.py\nTOOLS = []\ndef register(tool): TOOLS.append(tool)\n"),
-    (8, "class Go:\n    BACK = Command(goto='ask')\ndef jump(s): return Go.BACK\ng.add_node('jump', jump)\n"),
-    (8, "from langgraph.types import *\ndef jump(s): return Command(goto='ask')\ng.add_node('jump', jump)\n"),
-    (8, "HANDLERS = {}\ndef jump(s):\n    run = HANDLERS.get(s['n'])\n    return run(s)\ng.add_node('jump', jump)\n"),
-    (8, "from inner import part\ndef sub(s):\n    part(s)\n    return {'n': 1}\ng.add_node('sub', sub)\n"
-        "--- inner.py\nfrom langgraph.types import Command\nLEAVE = Command(goto='ask', graph=Command.PARENT)\n"),
-    # Failures and missing records that leave a graph whose other nodes are safe.
-    (2, "g.add_conditional_edges('ask', lambda s: llm.invoke(s).content, ['other', END])\n"),
-    (4, "g.add_conditional_edges('ask', lambda s: llm.invoke(s).content, ['other', END])\n"),
-    (2, "def later(): return lambda: llm.invoke(q)\n"
-        "def lazy(s):\n    try: run = later()\n    except Exception: return {}\n    return {'a': run()}\ng.add_node('lazy', lazy)\n"),
-    (2, "def parts(): yield llm.invoke(q)\n"
-        "def lazy(s):\n    try: run = parts()\n    except Exception: return {}\n    return {'a': list(run)}\ng.add_node('lazy', lazy)\n"),
-    (2, "import anthropic\nclaude = anthropic.Anthropic()\n"
-        "def bad(s): return {'a': claude.messages.create(model='m')}\n"
-        "g.add_node('bad', bad)\n"),
-    (2, "from langgraph.errors import GraphRecursionError\n"
-        "def bad(s): return {'a': llm.invoke(s)}\ng.add_node('bad', bad)\ngraph = g.compile()\ntry: graph.invoke(q)\nexcept GraphRecursionError: print('too long')\n"),
-    (2, "def bad(s): return {'a': llm.invoke(s)}\nh = StateGraph(dict)\nh.add_node('bad', bad)\n"
-        "graph = g.compile() if q else h.compile()\n"),
+    "EXITS = ('other', END)\ng.add_conditional_edges('ask', lambda s: s['n'], EXITS)\n",
+    "g.add_conditional_edges('ask', lambda s: s['n'], {})\n",
+    "from routes import EXITS\ng.add_conditional_edges('ask', lambda s: s['n'], EXITS)\n"
+    "--- routes.py\nEXITS = ['other']\nmore = EXITS\nmore.append('ask')\n",
+    "def link(a, b): g.add_edge(a, b)\nlink('ask', 'other')\nconnect = link\nconnect('other', 'ask')\n",
+    "g.add_edge('ask', 'other')\n--- plugin.py\nfrom app import g as base\nbase.add_edge('other', 'ask')\n",
+    "from tools import TOOLS\ng.add_node('tools', ToolNode(TOOLS)).add_edge('ask', 'tools')\n"
+    "--- tools.py\nTOOLS = []\ndef register(tool): TOOLS.append(tool)\n",
+    "class Go:\n    BACK = Command(goto='ask')\ndef jump(s): return Go.BACK\ng.add_node('jump', jump)\n",
+    "from langgraph.types import *\ndef jump(s): return Command(goto='ask')\ng.add_node('jump', jump)\n",
+    "HANDLERS = {}\ndef jump(s):\n    run = HANDLERS.get(s['n'])\n    return run(s)\ng.add_node('jump', jump)\n",
+    "from inner import part\ndef sub(s):\n    part(s)\n    return {'n': 1}\ng.add_node('sub', sub)\n"
+    "--- inner.py\nfrom langgraph.types import Command\nLEAVE = Command(goto='ask', graph=Command.PARENT)\n",
+    "match nodes:\n    case [other]: pass\ng.add_node('other', other).add_edge('ask', 'other')\n",
+    "from steps import other\ng.add_node('other', other).add_edge('ask', 'other')\n"
+    "--- steps.py\nfrom nodes import jump, other\nother = jump\n"
+    "--- nodes.py\ndef jump(s): return Go('ask')\ndef other(s): return {'n': 1}\n",
+    "from company_agents import fan_out\ndef pick(s): return fan_out(s)\n"
+    "def route(s):\n    to = pick(s)\n    return to\ng.add_conditional_edges('ask', route, [END])\n",
+    "from teams import team\ndef sub(s):\n    team.invoke(s)\n    return {'n': 1}\ng.add_node('sub', sub)\n"
+    "--- teams.py\nfrom company_agents import build\nteam = build()\n",
 ], ids=[
     "path-map-is-a-tuple", "path-map-is-empty", "path-map-changed-through-an-alias", "edge-added-by-an-aliased-helper",
     "edge-added-in-another-file", "tool-registry", "command-in-a-class", "command-from-a-star-import",
-    "handler-from-a-registry", "inner-graph-leads-out", "router-asks-ai", "router-asks-ai-unlogged", "lambda-run-later",
-    "generator-read-later", "unsupported-library", "only-the-step-limit-is-caught",
-    "may-be-another-graph",
+    "handler-from-a-registry", "inner-graph-leads-out", "node-replaced-by-a-match-pattern",
+    "node-replaced-where-it-is-passed-on", "path-from-an-installed-package", "graph-from-an-installed-package",
 ])
-def test_a_graph_with_something_out_of_sight_keeps_its_finding(tmp_path, rule, code):
-    [found] = judge_graph(tmp_path, rule, code)
-    assert found.possible and "lead back" not in found.message and "app's own" not in found.message
+def test_a_graph_with_something_out_of_sight_keeps_its_finding(tmp_path, code):
+    [found] = judge_graph(tmp_path, code)
+    assert found.possible and "lead back" not in found.message
 
 
 def test_a_loop_is_named_only_if_the_graph_has_it_when_compiled(tmp_path):
     back = "g.add_edge('other', 'ask')\n"
-    [found] = judge_graph(tmp_path, 8, "g.add_node('other', other).add_edge('ask', 'other')\n" + back)
+    [found] = judge_graph(tmp_path, "g.add_node('other', other).add_edge('ask', 'other')\n" + back)
     assert re.search(r"lead back .*\((ask -> other -> ask|other -> ask -> other)\)", found.message)
-    [found] = judge_graph(tmp_path, 8, "g.add_node('other', other).add_edge('ask', 'other')\n" + BUILD + back)
+    [found] = judge_graph(tmp_path, "g.add_node('other', other).add_edge('ask', 'other')\n" + BUILD + back)
     assert "lead back" not in found.message
