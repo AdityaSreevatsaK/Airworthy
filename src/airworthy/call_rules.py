@@ -95,10 +95,10 @@ def _hidden_agent_models(project: Project, rule_id: int) -> list[Unchecked]:
         if agent.api != "agent" or model is None or isinstance(model, ast.Constant):
             continue
         target = project.resolve(agent.module, model)
-        if target is None or target.origin is None or Also.PASSED_IN in target.also:
-            reason = _PASSED_IN if target is not None and target.origin is not None else (
-                not_supported(project.unsupported_models(agent.module, model)) or _AGENT_MODEL
-            )
+        untraced = target is None or target.origin is None
+        other = not_supported(project.unsupported_models(agent.module, model))
+        if untraced or other or Also.PASSED_IN in target.also:
+            reason = other or (_AGENT_MODEL if untraced else _PASSED_IN)
             hidden.append(Unchecked(rule_id, agent.module.rel, agent.origin.lineno, reason))
     return hidden
 
@@ -576,8 +576,28 @@ def _handling_at(values: Values, module: Module, node: ast.AST, depth: int) -> i
     function = module.function(node)
     if local in (Handling.YES, Handling.SWALLOWED):
         return local
-    above = _caller_handling(values, module, function, depth) if function is not None else Handling.NO
+    if function is None:
+        above = Handling.NO
+    elif function.decorator_list and _may_run_later(module, node):
+        above = Handling.UNKNOWN  # by then, the decorator may have finished
+    else:
+        above = _caller_handling(values, module, function, depth)
     return _with_what_follows(local, above)
+
+
+def _may_run_later(module: Module, node: ast.AST) -> bool:
+    """Whether code is in a lambda or generator expression, which may run after its function has returned."""
+    inner = {node}
+    for parent in module.ancestors(node):
+        if isinstance(parent, FUNCTIONS):
+            return False
+        # What a generator expression goes through is worked out at once, but the rest is not.
+        if isinstance(parent, ast.Lambda) or (
+            isinstance(parent, ast.GeneratorExp) and parent.generators[0].iter not in inner
+        ):
+            return True
+        inner.add(parent)
+    return False
 
 
 def _with_what_follows(local: int, above: int) -> int:
@@ -592,17 +612,29 @@ def _with_what_follows(local: int, above: int) -> int:
 
 def _decorator_handling(project: Project, module: Module, function: ast.AST) -> list[int] | None:
     """What each decorator does about failures, the outermost first. None if one does not plainly run the function."""
+    if function.decorator_list and _is_generator(module, function):
+        return None
     results = []
     for decorator in function.decorator_list:
         found = project.find_function(module, decorator)
-        run = _plain_run(*found, function) if found is not None and not _is_generator(module, function) else None
-        if run is None:
+        result = _wrapper_handling(project, *found, type(function)) if found is not None else None
+        if result is None:
             return None
-        results.append(_local_handling(project, found[0], run))
+        results.append(result)
     return results
 
 
-def _plain_run(module: Module, decorator: ast.AST, function: ast.AST) -> ast.Call | None:
+def _wrapper_handling(project: Project, module: Module, decorator: ast.AST, kind: type) -> int | None:
+    """The same for one decorator, kept because many functions may share it. `kind` is async or not."""
+    key = (decorator, kind)
+    kept = project.decorator_handling
+    if key not in kept:
+        run = _plain_run(module, decorator, kind)
+        kept[key] = _local_handling(project, module, run) if run is not None else None
+    return kept[key]
+
+
+def _plain_run(module: Module, decorator: ast.AST, kind: type) -> ast.Call | None:
     """Where a decorator's wrapper runs the function, if it always does so once and returns the result.
 
     Anything else, such as a decorator that registers the function, may retry or takes arguments, is not followed.
@@ -613,7 +645,7 @@ def _plain_run(module: Module, decorator: ast.AST, function: ast.AST) -> ast.Cal
     if (
         len(given) != 1 or len(wrappers) != 1 or spec.vararg or spec.kwarg or spec.kwonlyargs
         or decorator.decorator_list or isinstance(decorator, ast.AsyncFunctionDef)
-        or type(wrappers[0]) is not type(function)  # async for async, so that errors appear where it is awaited
+        or type(wrappers[0]) is not kind  # async for async, so that errors appear where it is awaited
         or not all(isinstance(n, (ast.Expr, ast.Assign, ast.Return)) for n in others)
         or (module.scope(decorator), decorator.name) in module.bindings
     ):
@@ -699,6 +731,8 @@ def _caller_handling(values: Values, module: Module, function: ast.AST, depth: i
         result = Handling.UNKNOWN
         # A decorator may handle failures or register a framework route.
         around = _decorator_handling(values.project, module, function)
+        if around and function in _leaving(values):
+            around = None
         follow_up = around is not None and depth < _MAX_CALLERS_UP
         calls = values.calls_of(function, decorated=True) if follow_up else None
         if calls is not None and calls.known:
@@ -721,6 +755,20 @@ def _caller_handling(values: Values, module: Module, function: ast.AST, depth: i
             result = _with_what_follows(local, result)
         kept[key] = result
     return kept[key]
+
+
+def _leaving(values: Values) -> set[ast.AST]:
+    """Functions that may return a coroutine to callers that cannot be seen, if the client is an async one.
+
+    It fails where it is awaited, which is outside any decorator, so what a decorator does proves nothing.
+    """
+    if values.project.leaving is None:
+        found: set[ast.AST] = set()
+        for node, when, module in ((*start(call), call.module) for call in values.project.calls):
+            if when is When.PERHAPS_AWAITED:
+                found |= follow(values, module, node, When.AWAITED, lambda step: {step.leaves} - {None}, "leaving")
+        values.project.leaving = found
+    return values.project.leaving
 
 
 def _unhandled_stream(values: Values, call: AICall) -> tuple[bool, bool]:

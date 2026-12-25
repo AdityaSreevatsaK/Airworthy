@@ -1003,6 +1003,8 @@ class Project:
         self._graphs: dict[Binding | ast.AST, Module | None] = {}  # where each StateGraph is made
         # Answers kept by the rules in call_rules.py, so that shared code is judged once.
         self.caller_handling: dict[tuple[ast.AST, int], int] = {}
+        self.decorator_handling: dict[tuple[ast.AST, type], int | None] = {}
+        self.leaving: set[ast.AST] | None = None
         self.callers: dict[str, list[tuple[Module, ast.Call]]] = defaultdict(list)
         self._calls_in_tests: dict[str, list[ast.Call]] = defaultdict(list)
         self.constructors: list[Target] = []
@@ -1216,7 +1218,7 @@ class Project:
         call = self._ai_call(module, node)
         if call:
             self.calls.append(call)
-            if call.target.partly_hidden and call.target.origin is not None:
+            if (call.target.partly_hidden or call.target.other_models) and call.target.origin is not None:
                 reason = not_supported(call.target.other_models) or _OTHER_MODEL
                 self.unfollowed.append(Unfollowed(module, node, (1, 3), reason))
         elif not built:

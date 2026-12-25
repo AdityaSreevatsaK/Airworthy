@@ -577,6 +577,50 @@ def test_error_handling(tmp_path, expected, code):
     assert judge(tmp_path, 2, SAFE + code) == expected
 
 
+GUARDED = SAFE + """either = AsyncOpenAI(timeout=20) if x else client
+def guarded(run):
+    def inner(*args):
+        try: return run(*args)
+        except Exception: return 'sorry'
+    return inner
+"""
+
+
+@pytest.mark.parametrize("expected, code", cases("""
+#: ok it fails while the function runs
+@guarded
+def f(q): return ASK
+f(1)
+#: possible in a lambda that is returned
+@guarded
+def f(): return lambda q: ASK
+f()(1)
+#: possible in a function that a returned lambda uses
+def ask(q): return ASK
+@guarded
+def f(): return lambda q: ask(q)
+f()(1)
+#: possible in a generator expression that is returned
+@guarded
+def f(qs): return (ASK for q in qs)
+for a in f([1]): print(a)
+#: ok what a generator expression goes through is worked out at once
+@guarded
+def f(q): return ' '.join(c.text for c in ASK.choices)
+f(1)
+#: possible a coroutine is returned if the client is an async one
+@guarded
+def f(q): return either.chat.completions.create(model='m', messages=q, max_tokens=5)
+f(1)
+#: ok an answer read in the function is not a coroutine
+@guarded
+def f(q): return either.chat.completions.create(model='m', messages=q, max_tokens=5).choices[0]
+f(1)
+"""))
+def test_a_decorator_handles_only_what_fails_while_the_function_runs(tmp_path, expected, code):
+    assert judge(tmp_path, 2, GUARDED + code) == expected
+
+
 @pytest.mark.parametrize("expected, code", cases("""
 #: ok gather gives the errors back
     tasks = [one(t) for t in 'ab']

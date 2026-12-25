@@ -3,7 +3,7 @@
 Last updated 25 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app). All 480 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
+the tidy app). All 501 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
 set described below.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -71,6 +71,8 @@ AI calls:
   Older methods, such as `predict`, are not listed on these models.
 - A LangChain model class from a package that Airworthy does not know, or `init_chat_model` with
   another provider's model, is listed as "could not be traced" even if it is created in plain sight.
+- If one variable holds a supported model and later another provider's, every call made on it is
+  listed as using an unsupported class, including those before the change.
 
 Rules:
 
@@ -79,9 +81,10 @@ Rules:
 - **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
   "possible" even if their errors are handled. Context managers from other packages are assumed not
   to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
-  arguments, retries, or runs the function only under a condition. If an error of the app's own is
-  caught around a LangGraph graph whose nodes cannot be followed, the run is listed as "could not be
-  checked".
+  arguments, retries, or runs the function only under a condition. So do calls inside a lambda or
+  generator expression in any decorated function, even one that is used up before the function ends.
+  If an error of the app's own is caught around a LangGraph graph whose nodes cannot be followed, the
+  run is listed as "could not be checked".
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
   `logger.warn(...)` does not count. Tracing for a whole app stays "possible" if it is switched on
   under `if __name__ == "__main__":`, in an async or decorated function, in one that is only passed
