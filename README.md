@@ -213,3 +213,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - SpecDetect4LLM: research on detecting code smells in applications that use LLMs
   ([arXiv 2512.18020](https://arxiv.org/abs/2512.18020),
   [arXiv 2605.22976](https://arxiv.org/abs/2605.22976)).
+
+## Licence
+
+[MIT](LICENSE).
