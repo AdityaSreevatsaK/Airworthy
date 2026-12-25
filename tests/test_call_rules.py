@@ -11,7 +11,7 @@ import pytest
 
 from airworthy.scanner import scan
 
-HEAD = """import asyncio, contextlib, httpx, itertools, logging, openai, queue, time
+HEAD = """import asyncio, contextlib, functools, httpx, itertools, logging, openai, queue, time
 from openai import OpenAI, AsyncOpenAI
 from langchain_openai import ChatOpenAI
 """
@@ -523,6 +523,55 @@ def main(bot):
     try: bot.run(1)
     except Exception: print('sorry')
 main(Bot())
+#: certain a decorator that only times the call
+def timed(run):
+    @functools.wraps(run)
+    def inner(*args):
+        begun = time.time()
+        result = run(*args)
+        print(run.__name__, time.time() - begun)
+        return result
+    return inner
+@timed
+def f(q): return ASK
+f(1)
+#: ok a decorator that catches
+def guarded(run):
+    def inner(*args):
+        try: return run(*args)
+        except Exception: return 'sorry'
+    return inner
+@guarded
+def f(q): return ASK
+f(1)
+#: possible a decorator that may not run it
+def once(run):
+    seen = {}
+    def inner(q):
+        if q not in seen: seen[q] = run(q)
+        return seen[q]
+    return inner
+@once
+def f(q): return ASK
+f(1)
+#: possible a decorator that also keeps it for other callers
+def route(run):
+    def inner(*args): return run(*args)
+    ROUTES.append(inner)
+    return inner
+@route
+def f(q): return ASK
+f(1)
+#: possible a decorator around code that runs later
+def guarded(run):
+    def inner(*args):
+        try: return run(*args)
+        except Exception: return 'sorry'
+    return inner
+@guarded
+def f(q):
+    for part in llm.stream(q): yield part
+for part in f(1): print(part)
 """))
 def test_error_handling(tmp_path, expected, code):
     assert judge(tmp_path, 2, SAFE + code) == expected

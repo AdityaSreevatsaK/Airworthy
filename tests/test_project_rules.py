@@ -46,6 +46,13 @@ def test_model_constants_are_repeats_only_if_written_twice(app):
     assert len(messages(folder, 7)) == 1
 
 
+@pytest.mark.parametrize("name, shown", [("llama3", True), ("sk-" + "Fake7a1B2c3D4e5F", False)])
+def test_model_names_of_other_providers_are_repeats_too(app, name, shown):
+    code = f"from langchain_ollama import OllamaLLM\nllm = OllamaLLM(model='{name}')\n"
+    [message] = messages(app(a=code, b=code), 7)
+    assert "written in 2 files" in message and (name in message) is shown
+
+
 def test_a_serious_finding_rules_out_an_a_even_if_only_possible():
     finding = Finding(2, "high", "a.py", 1, "", "", possible=True)
     serious = grade([finding], 1, 0)

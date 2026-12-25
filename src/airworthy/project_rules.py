@@ -618,9 +618,10 @@ def _definitions(project: Project, module: Module, name: ast.AST) -> list[tuple[
 def check_model_names(project: Project) -> list[Finding]:
     names: set[str] = set()
     calls = [(c.module, c.node) for c in project.calls]
-    for module, call in calls + [(t.module, t.origin) for t in project.constructors + project.agents]:
+    made = [(t.module, t.origin) for t in project.constructors + project.agents]
+    for module, call in calls + made + project.other_models:
         assert module is not None and call is not None
-        given = [keyword(call, "model"), keyword(call, "model_name")]
+        given = [keyword(call, name) for name in ("model", "model_name", "model_id")]
         if attr_name(call) in ("init_chat_model", "create_agent") and call.args:
             given.append(call.args[0])
         for expr in given:

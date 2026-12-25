@@ -68,6 +68,11 @@ AI calls:
   checked.
 - An agent that uses another provider's model, as in `create_agent("claude-sonnet-4-5", ...)`, is
   checked, but nothing says that its timeout and answer length limit were not.
+- Calls made directly on a LangChain model of another provider, as in `ChatOllama(...).invoke(q)` or
+  `(prompt | ChatOllama(...)).invoke(q)`, are listed but not checked for error handling or logging.
+  Older methods, such as `predict`, are not listed on these models.
+- A LangChain model class from a package that Airworthy does not know, or `init_chat_model` with
+  another provider's model, is listed as "could not be traced" even if it is created in plain sight.
 
 Rules:
 
@@ -75,7 +80,8 @@ Rules:
   is still reported.
 - **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
   "possible" even if their errors are handled. Context managers from other packages are assumed not
-  to catch errors.
+  to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
+  arguments, retries, or runs the function only under a condition.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
   `logger.warn(...)` does not count.
 - **Secrets (5):**
@@ -84,11 +90,13 @@ Rules:
   - About 1 to 4% of random GitLab, Slack and Stripe keys are not reported.
   - A plain word in a dictionary, as in `{"password": "sunshine"}`, is taken for a label.
 - **Model names (7):** a name passed as an argument to the project's own functions is not followed.
+  For models of other providers, only names given as `model`, `model_name` or `model_id` count.
 - **Agent loops (8):** functions that call themselves are not checked.
 - **Personal data (9):** streamed chunks, printed answers and text rewritten by another function are
   not followed.
 - **Answer tests (10):** tests that go through a web endpoint are not recognised, so the finding
-  stays, marked "possible".
+  stays, marked "possible". If no AI call in the project could be followed, this rule is skipped, and
+  the report does not say so.
 
 ## One unexplained crash
 
