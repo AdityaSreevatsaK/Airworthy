@@ -4,7 +4,9 @@ Airworthy reads the code of a Python GenAI app, looks for ten missing production
 grades the app from A to F and proposes fixes. It works offline, uses no AI and never runs the
 code it scans.
 
-It supports the OpenAI SDK, the Groq SDK and LangChain (including LangGraph agents).
+It supports the OpenAI SDK, the Groq SDK and LangChain (including LangGraph agents). LangChain models
+are fully checked only if they are OpenAI, Azure OpenAI or Groq ones. See
+[Supported LangChain models](#supported-langchain-models).
 
 > **Early version.** Commit or back up your project before you run `airworthy fix`. Review each
 > change, and run your own tests afterwards. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
@@ -92,6 +94,21 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
 - **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
   is reported but not shown.
 
+### Supported LangChain models
+
+Rules 1 and 3 check the timeout and answer length limit of these classes:
+
+- `ChatOpenAI`, `AzureChatOpenAI`, `OpenAI` and `AzureOpenAI`. The last two limit answers themselves
+- `ChatGroq`
+- `OpenAIEmbeddings` and `AzureOpenAIEmbeddings`, for the timeout only
+- `init_chat_model` and `create_agent`, if they are given an OpenAI or Groq model name.
+
+Models of other providers, such as `ChatOllama`, `ChatAnthropic`, `ChatGoogleGenerativeAI` and
+`ChatBedrock`, are recognised, but their defaults have not been verified. The report names the class
+under "Could not be checked" instead of guessing. A LangChain chain or agent built on one is still
+checked for error handling, logging and the other rules. A call made on the model itself, or on a
+`prompt | model` chain, is only listed. Rule 7 counts their model names.
+
 ### Could not be checked
 
 Sometimes a setting is out of sight: the client is passed in as a parameter, comes from another
@@ -170,16 +187,18 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   does not show that the app is secure, accurate or compliant.
 - Only Python files are read. Keys in `.env`, notebooks, YAML or version history are not found, and
   settings made in gateways, proxies or environment variables are not seen.
-- Only the OpenAI SDK, Groq SDK and LangChain are recognised. Calls through other libraries are not
-  mentioned, even in an app that also uses a supported one. The report lists files that import a
+- Only the OpenAI SDK, Groq SDK and LangChain are recognised, and only the LangChain models
+  [listed above](#supported-langchain-models) are fully checked. Calls through other libraries are
+  not mentioned, even in an app that also uses a supported one. The report lists files that import a
   supported library but show no call that could be followed.
 - `**options` and clients passed in as parameters are listed as "could not be checked", even if the
   code that supplies them is in the same project. A call that takes `**options` may also turn
   streaming on without this being seen.
 - Error handling is traced through callers, and for coroutines, tasks and LangChain streams to the
   place where they are awaited or read. A method call counts only if the object can be traced to its
-  class. Otherwise the finding is marked "possible". Framework-level handlers, such as web
-  middleware, are not seen, so check findings marked "possible".
+  class. Otherwise the finding is marked "possible". A decorator is seen through only if the project
+  defines it and it plainly runs the function and returns its result. Framework-level handlers, such
+  as web middleware, are not seen, so check findings marked "possible".
 - Any log line in the function that makes a call, or in a decorator from the same project, counts as
   logging, even if it records little. So does any LangChain callback.
 - Personal data is guessed from names such as `email` and from email addresses in text. It will miss

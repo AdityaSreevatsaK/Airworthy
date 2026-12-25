@@ -43,6 +43,23 @@ LANGCHAIN_MODELS = {
         ("OpenAIEmbeddings", "openai", "embeddings"), ("AzureOpenAIEmbeddings", "azure", "embeddings"),
     )
 } | {("langchain_groq", "ChatGroq"): ("groq", "chat")}
+# Model classes of other providers, by package. Their defaults and option names have not been checked, so the
+# report only names them. In the packages below them, every class in these modules is a model.
+_OTHER_MODELS = {
+    "langchain_anthropic": {"ChatAnthropic", "AnthropicLLM"},
+    "langchain_aws": {"ChatBedrock", "ChatBedrockConverse", "BedrockLLM"},
+    "langchain_cohere": {"ChatCohere", "Cohere"},
+    "langchain_deepseek": {"ChatDeepSeek"},
+    "langchain_fireworks": {"ChatFireworks", "Fireworks"},
+    "langchain_google_genai": {"ChatGoogleGenerativeAI", "GoogleGenerativeAI"},
+    "langchain_google_vertexai": {"ChatVertexAI", "VertexAI"},
+    "langchain_huggingface": {"ChatHuggingFace", "HuggingFaceEndpoint", "HuggingFacePipeline"},
+    "langchain_mistralai": {"ChatMistralAI"},
+    "langchain_ollama": {"ChatOllama", "OllamaLLM"},
+    "langchain_together": {"ChatTogether", "Together"},
+    "langchain_xai": {"ChatXAI"},
+}
+_OLDER_PACKAGES, _MODEL_MODULES = {"langchain_community", "langchain"}, {"chat_models", "llms"}
 # Annotations that say "some model", without saying which.
 LANGCHAIN_MODEL_TYPES = {"BaseChatModel", "BaseLanguageModel", "BaseLLM", "LanguageModelLike"}
 AGENT_FACTORIES = {"create_agent", "create_react_agent"}
@@ -145,6 +162,12 @@ class Target:
     kind: str = "chat"  # of a LangChain model: chat | text | embeddings
     partly_hidden: bool = False  # the same chain seems to use another model, which is out of sight
     also: frozenset[Also] = frozenset()
+    unsupported: frozenset[str | None] = frozenset()  # see _Found
+
+    @property
+    def other_models(self) -> frozenset[str]:
+        """The unsupported model classes it is made with, or none if another model may be used too."""
+        return frozenset() if None in self.unsupported else self.unsupported
 
     @property
     def answers(self) -> bool:
@@ -226,6 +249,14 @@ _OLD_API = "this is the OpenAI library's interface from before version 1, which 
 _MAYBE_SDK = "this looks like an OpenAI or Groq call, but the client could not be traced"
 _OTHER_PROVIDER = "this agent's model could not be matched to OpenAI or Groq, so its settings were not checked"
 _UNUSUAL = "this file uses a supported AI library, but no AI call in it could be followed"
+
+
+def not_supported(names: frozenset[str]) -> str:
+    """Says that model classes are not covered, or "" if there are none."""
+    if not names:
+        return ""
+    are = "are not supported model classes" if len(names) > 1 else "is not a supported model class"
+    return f"{' and '.join(sorted(names))} {are}, so this was not checked"
 
 
 def _stream_entry(values: list[ast.AST]) -> ast.expr | None:
@@ -727,11 +758,30 @@ class _Found:
     declared: bool = False  # an annotation gives the type, so values out of sight must match it
     hidden: int = 0  # with no target, how likely it is to run an AI model that is out of sight
     also: frozenset[Also] = frozenset()  # the same as on the target, if there is one
+    # Model classes of providers that are not supported, which the code makes here. None stands for another model
+    # that is out of sight. This is also the same as on the target.
+    unsupported: frozenset[str | None] = frozenset()
 
     @staticmethod
     def of(target: Target) -> "_Found":
         modes = frozenset({target.is_async}) if target.api == "sdk" else frozenset()
-        return _Found(target, frozenset({(target.api, target.library)}), modes, also=target.also)
+        return _Found(
+            target, frozenset({(target.api, target.library)}), modes, also=target.also, unsupported=target.unsupported,
+        )
+
+    @property
+    def out_of_sight(self) -> bool:
+        """Whether it may be a model that is made where the code does not show it."""
+        if self.unsupported or Also.PASSED_IN in self.also:
+            return not self.unsupported
+        untraced = self.target is not None and self.target.answers and self.target.origin is None and not self.declared
+        return (untraced or None in self.modes) and Also.LEFT_OUT not in self.also
+
+    def naming(self, unsupported: frozenset[str | None]) -> "_Found":
+        if self.unsupported == unsupported:
+            return self
+        target = replace(self.target, unsupported=unsupported) if self.target is not None else None
+        return replace(self, target=target, unsupported=unsupported)
 
     def merge(self, other: "_Found", target: Target | None) -> "_Found":
         also = self.also | other.also
@@ -739,7 +789,8 @@ class _Found:
             replace(target, also=also) if target is not None and target.also != also else target,
             self.kinds | other.kinds, self.modes | other.modes, self.declared or other.declared,
             max(self.hidden, other.hidden) if target is None else 0, also,
-        )
+            target.unsupported if target is not None else frozenset(),
+        ).naming(_unsupported_in([self, other]))
 
     def then(self, later: "_Found", always: bool = False) -> "_Found":
         """The effect of a later assignment to the same name. `always` means that no path avoids it."""
@@ -748,7 +799,7 @@ class _Found:
             later.target.origin is None and self.target is not None and self.target.origin is not None
         )
         if always and (self.target is None or not keep):
-            return replace(self, also=frozenset()).merge(later, later.target)
+            return replace(self, also=frozenset()).merge(later, later.target).naming(later.unsupported)
         return self.merge(later, self.target if keep else later.target)
 
     def otherwise(self, other: "_Found") -> "_Found":
@@ -781,6 +832,8 @@ class _Found:
     def beside(self, other: "_Found") -> "_Found":
         """The same value, given what else may be in its place. Its settings are still the ones seen here."""
         settled = self.settled()
+        if settled.unsupported and other != _NOTHING:
+            settled = settled.naming(settled.unsupported | {None})
         if settled.target is None:
             return settled
         is_sdk = settled.target.api == "sdk"
@@ -795,7 +848,9 @@ class _Found:
         modes = self.modes - {None} if trusted else self.modes
         also = self.also - {Also.ANOTHER} if trusted else self.also
         if self.target is None:
-            return replace(_UNKNOWN if modes else _NOTHING, hidden=self.hidden, also=also)
+            return replace(
+                _UNKNOWN if modes else _NOTHING, hidden=self.hidden, also=also, unsupported=self.unsupported,
+            )
         certain = self.target.certain and len(self.kinds) == 1 and not modes >= {True, False}
         unproven = also & {Also.TYPE_ONLY, Also.ANOTHER}
         is_async = next(iter(modes)) if len(modes) == 1 and not unproven else None
@@ -821,6 +876,12 @@ _LEFT_OUT = _Found(also=frozenset({Also.LEFT_OUT}))
 _DECLARED = _Found(hidden=POSSIBLE)  # given no value where it is declared, so another class must give it one
 
 
+def _unsupported_in(parts: list[_Found]) -> frozenset[str | None]:
+    """The unsupported models among some values, with None if another of the values may be a model out of sight."""
+    names = frozenset().union(*(part.unsupported for part in parts))
+    return names | {None} if names and any(part.out_of_sight for part in parts) else names
+
+
 def _any_of(options: list[_Found]) -> _Found:
     """What other values may be in a place where a client or model was found, for _Found.beside."""
     result = _NOTHING
@@ -833,13 +894,19 @@ def _together(steps: list[_Found]) -> _Found:
     """Steps that all run, as in a chain. The first model found stands for the whole."""
     models = [s.target for s in steps if s.target is not None and s.target.answers]
     likely = any(s.target is None and s.hidden == LIKELY for s in steps)
+    # Every step runs, so one that is not likely to be a model leaves no doubt about the others.
+    unsupported = _unsupported_in([s for s in steps if s.target is not None or s.unsupported or s.hidden == LIKELY])
     if not models:
-        return replace(_UNKNOWN, hidden=max((s.hidden for s in steps if s.target is None), default=UNLIKELY))
+        return replace(
+            _UNKNOWN, hidden=max((s.hidden for s in steps if s.target is None), default=UNLIKELY),
+            unsupported=unsupported,
+        )
     first, *others = models
     return _Found.of(replace(
         first,
         piped_after=len(first.layers) if first.piped_after is None else first.piped_after,
         partly_hidden=likely or first.partly_hidden or any(o.partly_hidden or o.origin is None for o in others),
+        unsupported=unsupported,
     ))
 
 
@@ -936,12 +1003,15 @@ class Project:
         self._graphs: dict[Binding | ast.AST, Module | None] = {}  # where each StateGraph is made
         # Answers kept by the rules in call_rules.py, so that shared code is judged once.
         self.caller_handling: dict[tuple[ast.AST, int], int] = {}
+        self.decorator_handling: dict[tuple[ast.AST, type], int | None] = {}
+        self.leaving: set[ast.AST] | None = None
         self.callers: dict[str, list[tuple[Module, ast.Call]]] = defaultdict(list)
         self._calls_in_tests: dict[str, list[ast.Call]] = defaultdict(list)
         self.constructors: list[Target] = []
         self.agents: list[Target] = []
         self.calls: list[AICall] = []
         self.unfollowed: list[Unfollowed] = []
+        self.other_models: list[tuple[Module, ast.Call]] = []  # where models of unsupported providers are made
         self.uses_langchain = any(_imports_langchain(m) for m in self.app_modules)
         self.uses_sdk = any(_imports_sdk(m) for m in self.app_modules)
         self._aliased: set[ast.AST] = set()  # methods given a name that a followed call uses
@@ -1138,11 +1208,14 @@ class Project:
                 self.unfollowed.append(Unfollowed(module, node, (1, 3), _NO_MODEL))
             if built.api == "agent" and built.library == "unknown" and _names_its_model(node):
                 self.unfollowed.append(Unfollowed(module, node, (1, 3), _OTHER_PROVIDER))
+        elif self._other_models(module, node.func):
+            self.other_models.append((module, node))
         call = self._ai_call(module, node)
         if call:
             self.calls.append(call)
-            if call.target.partly_hidden and call.target.origin is not None:
-                self.unfollowed.append(Unfollowed(module, node, (1, 3), _OTHER_MODEL))
+            if (call.target.partly_hidden or call.target.other_models) and call.target.origin is not None:
+                reason = not_supported(call.target.other_models) or _OTHER_MODEL
+                self.unfollowed.append(Unfollowed(module, node, (1, 3), reason))
         elif not built:
             reason = self._why_not_followed(module, node)
             if reason:
@@ -1215,6 +1288,11 @@ class Project:
         `is_async` is None when the possible values differ, or when one of them is out of sight.
         """
         return self._answer((self._expression, module, expr, True)).target
+
+    def unsupported_models(self, module: Module, expr: ast.AST) -> frozenset[str]:
+        """The model classes of unsupported providers behind an expression, or none if there may be another model."""
+        found = self._answer((self._expression, module, expr, True)).unsupported
+        return frozenset() if None in found else found
 
     def _answer(self, question: tuple) -> _Found:
         """Answer a question, and everything it depends on, once.
@@ -1322,7 +1400,9 @@ class Project:
         if isinstance(expr, ast.Dict):  # a step that runs each of its values
             values = [v for v in expr.values if not isinstance(v, ast.Constant)]
             found = _together([ask(self._expression, module, value) for value in values])
-            return found if found.target is not None else replace(_NOTHING, hidden=found.hidden)
+            return found if found.target is not None else replace(
+                _NOTHING, hidden=found.hidden, unsupported=found.unsupported,
+            )
         if isinstance(expr, ast.Subscript):
             return self._item(ask, module, expr.value, expr.slice)
         if isinstance(expr, (ast.IfExp, ast.BoolOp)):
@@ -1705,6 +1785,16 @@ class Project:
                     result = max(result, _suggests_model(name, POSSIBLE))
         return result
 
+    def _other_models(self, module: Module, func: ast.AST) -> frozenset[str]:
+        """The class that a call makes, if it is certain to be a model of a provider that is not supported.
+
+        It can have two names, as in `try: from langchain_ollama import OllamaLLM`, else the older Ollama.
+        """
+        names = {_other_model(origin) for origin in module.origins(func)}
+        if None in names or self._is_own(module, func) or self._also(module, func):
+            return frozenset()
+        return frozenset(names)
+
     def _constructed(self, module: Module, call: ast.Call) -> Target | None:
         known = self._known_class(module, call.func)
         if known:
@@ -1768,6 +1858,9 @@ class Project:
         built = self._constructed(module, call)
         if built:
             return _Found.of(built)
+        other = self._other_models(module, call.func)
+        if other:
+            return replace(_UNKNOWN, hidden=LIKELY, unsupported=other)
         if isinstance(call.func, ast.Attribute) and call.func.attr in LAYER_METHODS:
             base = ask(self._expression, module, call.func.value)
             others = _inputs(call) if call.func.attr in ("with_fallbacks", "configurable_alternatives") else []
@@ -1781,7 +1874,9 @@ class Project:
             also = base.target.also
             if call.func.attr in ("with_options", "copy"):
                 also |= _server_of(module, call, base.target.library)
-            return _Found.of(replace(base.target, layers=layers, partly_hidden=hidden, also=also))
+            return _Found.of(replace(
+                base.target, layers=layers, partly_hidden=hidden, also=also, unsupported=either.unsupported,
+            ))
         owner = module.owner(call.func)
         method = module.method(call.func)
         if owner is not None and method is not None:
@@ -1923,8 +2018,10 @@ class Project:
             asks_model = parts[-1] == "from_llm" or keyword(call, "llm") is not None or name.startswith("create_")
             return found if asks_model and found.hidden == LIKELY else _NOTHING
         if "chains" in parts or likely == LIKELY and re.search(r"chain|agent|qa", name, re.IGNORECASE):
-            return _Found.of(Target("langchain", module=module, certain=False, piped_after=0))
-        return replace(_UNKNOWN, hidden=likely)
+            return _Found.of(Target(
+                "langchain", module=module, certain=False, piped_after=0, unsupported=found.unsupported,
+            ))
+        return replace(_UNKNOWN, hidden=likely, unsupported=found.unsupported)
 
     def _method_result(self, ask: _Ask, module: Module, owner: ast.ClassDef, method: ast.AST) -> _Found:
         found = ask(self._returned, module, method)
@@ -2157,7 +2254,9 @@ class Project:
             return _OLD_API
         if func.attr in RUN_METHODS or func.attr in ("run", "arun"):
             aws_lambda = keyword(node, "FunctionName") is not None
-            return _NOT_TRACED if not aws_lambda and self._may_run_model(module, func) else ""
+            if aws_lambda or not self._may_run_model(module, func):
+                return ""
+            return not_supported(self.unsupported_models(module, func.value)) or _NOT_TRACED
         if self._may_be_sdk(module, node, func):
             return _MAYBE_SDK
         return _OTHER_API if self._uses_other_api(module, node, func) else ""
@@ -2304,6 +2403,19 @@ def _last_name(expr: ast.AST) -> str:
 
 def _is_langchain(dotted: str) -> bool:
     return dotted.partition(".")[0].startswith(("langchain", "langgraph"))
+
+
+def _other_model(dotted: str) -> str | None:
+    """The name of an imported model class if its provider is not supported."""
+    parts = dotted.split(".")
+    if parts[-1].startswith("from_"):  # such as HuggingFacePipeline.from_model_id
+        parts.pop()
+    package, name = parts[0], parts[-1]
+    if (package, name) in LANGCHAIN_MODELS:
+        return None
+    older = package in _OLDER_PACKAGES and len(parts) > 2 and parts[1] in _MODEL_MODULES
+    is_model = older and name[:1].isupper() and not name.endswith(("Error", "Exception"))
+    return name if is_model or name in _OTHER_MODELS.get(package, ()) else None
 
 
 def _imports_langchain(module: Module) -> bool:
@@ -2524,7 +2636,8 @@ def _follows_super(expr: ast.AST) -> bool:
 
 def _doubted(target: Target) -> Target:
     """The same, when something else may be used in its place."""
-    return replace(target, is_async=None, also=target.also | {Also.ANOTHER})
+    unsupported = target.unsupported and target.unsupported | {None}
+    return replace(target, is_async=None, also=target.also | {Also.ANOTHER}, unsupported=unsupported)
 
 
 _DICT_CHANGES = {"update", "setdefault"}

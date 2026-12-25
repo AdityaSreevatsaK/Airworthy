@@ -291,9 +291,34 @@ def test_a_graph_made_in_one_expression_or_by_a_function_needs_a_step_limit(chec
         "from langgraph.graph import StateGraph\ndef build():\n    b = StateGraph(dict)\n    b = b.add_node('a', f)\n"
         f"    return b\ngraph = {graph}.compile()\ngraph.invoke(q)\n"
     )
-    assert [f.rule_id for f in check(code).findings if f.rule_id == 8] == [8]
+    [found] = [f for f in check(code).findings if f.rule_id == 8]
+    assert "recursion_limit" in found.fix and "Middleware" not in found.fix  # which only create_agent takes
     limited = code.replace("invoke(q)", "invoke(q, config={'recursion_limit': 9})")
     assert 8 not in {f.rule_id for f in check(limited).findings}
+
+
+@pytest.mark.parametrize("make, reason", [
+    ("from langchain_ollama.llms import OllamaLLM\nllm = OllamaLLM(model='m')", "OllamaLLM is not a supported"),
+    ("from langchain_community.llms import Ollama as Local\nllm = Local(model='m')", "Ollama is not a supported"),
+    ("from langchain_anthropic import ChatAnthropic\ndef make(): return ChatAnthropic(model='m')\nllm = make()",
+     "ChatAnthropic is not a supported"),
+    ("from shop.models import ChatOllama\nllm = ChatOllama(model='m')", "could not be traced"),
+    ("from langchain_ollama import ChatOllama\nllm = ChatOllama(model='m') if local else load()", "could not be traced"),
+])
+def test_a_model_of_another_provider_is_named_if_it_is_certain_to_be_one(check, make, reason):
+    result = check(f"{CLASSIC}{make}\ncreate_retrieval_chain(r, LLMChain(llm=llm, prompt=p)).invoke(q)\n")
+    assert result.ai_calls == 1 and {u.rule_id for u in result.unchecked} == {1, 3}
+    assert all(reason in u.reason for u in result.unchecked)
+    assert not [f for f in result.findings if f.rule_id in (1, 3)]
+
+
+@pytest.mark.parametrize("use", ["(prompt | llm).invoke(q)", "create_agent(llm, tools=[]).invoke(q)"])
+def test_a_model_of_another_provider_is_named_beside_a_supported_one(check, use):
+    options = "ChatOllama(model='m') if local else ChatOpenAI(timeout=5, max_tokens=5)"
+    imports = "from langchain.agents import create_agent\nfrom langchain_ollama import ChatOllama\n"
+    result = check(f"{imports}from langchain_openai import ChatOpenAI\nllm = {options}\n{use}\n")
+    assert [u.rule_id for u in result.unchecked] == [1, 3]
+    assert all("ChatOllama is not a supported" in u.reason for u in result.unchecked)
 
 
 def test_tools_are_not_listed_as_ai_calls(check):

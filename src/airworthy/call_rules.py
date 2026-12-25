@@ -17,7 +17,7 @@ from weakref import WeakKeyDictionary
 
 from .analysis import (
     AICall, Also, Binding, FUNCTIONS, RUN_METHODS, SDK_TOKEN_OPTIONS, SERVER_OPTIONS, Module, Project, State, Target,
-    attr_name, dict_value, is_none, keyword, method_of, setting,
+    attr_name, dict_value, is_none, keyword, method_of, not_supported, setting,
 )
 from .deadlines import Deadlines
 from .findings import Edit, Finding, Unchecked
@@ -92,10 +92,17 @@ def _hidden_agent_models(project: Project, rule_id: int) -> list[Unchecked]:
         if agent.api != "agent" or model is None or isinstance(model, ast.Constant):
             continue
         target = project.resolve(agent.module, model)
-        if target is None or target.origin is None or Also.PASSED_IN in target.also:
-            reason = _PASSED_IN if target is not None and target.origin is not None else _AGENT_MODEL
+        untraced = target is None or target.origin is None
+        other = not_supported(project.unsupported_models(agent.module, model))
+        if untraced or other or Also.PASSED_IN in target.also:
+            reason = other or (_AGENT_MODEL if untraced else _PASSED_IN)
             hidden.append(Unchecked(rule_id, agent.module.rel, agent.origin.lineno, reason))
     return hidden
+
+
+def _why_untraced(target: Target) -> str:
+    """Why the settings of a client or model are out of sight, when no supported one was found."""
+    return not_supported(target.other_models) or _CREATED_ELSEWHERE
 
 
 def _effective(
@@ -324,7 +331,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 manual = manual or (_ANOTHER if doubted else "")
                 add(call.module, call.node, replace(call.target, module=call.module), none, doubted, manual, (call,))
         else:
-            reason = reasons[call] if call.target.certain or limited[call] is None else _CREATED_ELSEWHERE
+            reason = reasons[call] if call.target.certain or limited[call] is None else _why_untraced(call.target)
             unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, reason))
     return findings, unchecked
 
@@ -566,11 +573,147 @@ def _handling_at(values: Values, module: Module, node: ast.AST, depth: int) -> i
     function = module.function(node)
     if local in (Handling.YES, Handling.SWALLOWED):
         return local
-    above = _caller_handling(values, module, function, depth) if function is not None else Handling.NO
+    if function is None:
+        above = Handling.NO
+    elif function.decorator_list and _may_run_later(module, node):
+        above = Handling.UNKNOWN  # by then, the decorator may have finished
+    else:
+        above = _caller_handling(values, module, function, depth)
+    return _with_what_follows(local, above)
+
+
+def _may_run_later(module: Module, node: ast.AST) -> bool:
+    """Whether code is in a lambda or generator expression, which may run after its function has returned."""
+    inner = {node}
+    for parent in module.ancestors(node):
+        if isinstance(parent, FUNCTIONS):
+            return False
+        # What a generator expression goes through is worked out at once, but the rest is not.
+        if isinstance(parent, ast.Lambda) or (
+            isinstance(parent, ast.GeneratorExp) and parent.generators[0].iter not in inner
+        ):
+            return True
+        inner.add(parent)
+    return False
+
+
+def _with_what_follows(local: int, above: int) -> int:
+    """What happens to an error, given what one place does about it and what is done further up."""
+    if local in (Handling.YES, Handling.SWALLOWED):
+        return local
     if local == Handling.LOGGED:
         # Logging an error and leaving it to the caller is a decision, unless no caller handles it.
         return Handling.YES if above == Handling.UNKNOWN else above
     return min(local, above)
+
+
+def _decorator_handling(project: Project, module: Module, function: ast.AST) -> list[int] | None:
+    """What each decorator does about failures, the outermost first. None if one does not plainly run the function."""
+    if function.decorator_list and _is_generator(module, function):
+        return None
+    results = []
+    for decorator in function.decorator_list:
+        found = project.find_function(module, decorator)
+        result = _wrapper_handling(project, *found, type(function)) if found is not None else None
+        if result is None:
+            return None
+        results.append(result)
+    return results
+
+
+def _wrapper_handling(project: Project, module: Module, decorator: ast.AST, kind: type) -> int | None:
+    """The same for one decorator, kept because many functions may share it. `kind` is async or not."""
+    key = (decorator, kind)
+    kept = project.decorator_handling
+    if key not in kept:
+        run = _plain_run(module, decorator, kind)
+        kept[key] = _local_handling(project, module, run) if run is not None else None
+    return kept[key]
+
+
+def _plain_run(module: Module, decorator: ast.AST, kind: type) -> ast.Call | None:
+    """Where a decorator's wrapper runs the function, if it always does so once and returns the result.
+
+    Anything else, such as a decorator that registers the function, may retry or takes arguments, is not followed.
+    """
+    spec, wrappers = decorator.args, [n for n in decorator.body if isinstance(n, FUNCTIONS)]
+    given = [*spec.posonlyargs, *spec.args]
+    others = [n for n in decorator.body if n not in wrappers]
+    if (
+        len(given) != 1 or len(wrappers) != 1 or spec.vararg or spec.kwarg or spec.kwonlyargs
+        or decorator.decorator_list or isinstance(decorator, ast.AsyncFunctionDef)
+        or type(wrappers[0]) is not kind  # async for async, so that errors appear where it is awaited
+        or not all(isinstance(n, (ast.Expr, ast.Assign, ast.Return)) for n in others)
+        or (module.scope(decorator), decorator.name) in module.bindings
+    ):
+        return None
+    name, wrapper = given[0].arg, wrappers[0]
+    returned = module.returned.get(decorator, [])
+    is_wrapper = len(returned) == 1 and isinstance(returned[0], ast.Name) and returned[0].id == wrapper.name
+    if not is_wrapper or (decorator, wrapper.name) in module.bindings or _is_generator(module, wrapper):
+        return None
+    if any(module.qualname(getattr(d, "func", d)) != "functools.wraps" for d in wrapper.decorator_list):
+        return None
+    if len(module.uses(decorator).get(wrapper.name, ())) != 1:
+        return None  # also kept somewhere, so not every caller can be seen
+    runs = []
+    for use in (n for n in ast.walk(decorator) if isinstance(n, ast.Name) and n.id == name):
+        parent = module.parents[use]
+        if isinstance(parent, ast.Call) and parent.func is use and module.scope(use) is wrapper:
+            runs.append(parent)
+        elif not isinstance(parent, ast.Attribute) and parent not in wrapper.decorator_list:
+            return None  # replaced, or handed to other code
+    if len(runs) != 1 or len(module.binding_in(decorator, name).values) != 1:
+        return None
+    return runs[0] if _always_returns(module, wrapper, runs[0]) else None
+
+
+def _always_returns(module: Module, wrapper: ast.AST, run: ast.Call) -> bool:
+    """Whether a wrapper runs a call each time and returns its result, unless the call fails."""
+    result = module.parents[run] if isinstance(wrapper, ast.AsyncFunctionDef) else run
+    if result is not run and not isinstance(result, ast.Await):
+        return False
+    statement = module.parents[result]
+    kept = statement.targets[0] if isinstance(statement, ast.Assign) and len(statement.targets) == 1 else None
+    if not isinstance(statement, ast.Return) and not isinstance(kept, ast.Name):
+        return False
+    child: ast.AST = statement
+    for parent in module.ancestors(statement):
+        if parent is wrapper:
+            break
+        if not isinstance(parent, (*_TRIES, ast.With, ast.AsyncWith)) or child not in parent.body:
+            return False  # under a condition or in a loop, so it may not run, or may run again
+        child = parent
+
+    def after_failure(node: ast.AST) -> bool:
+        return any(isinstance(a, ast.ExceptHandler) for a in module.ancestors(node))
+
+    if isinstance(kept, ast.Name):
+        values = module.lookup(kept)
+        if module.partly_hidden(kept) or any(
+            v is not result and not is_none(v) and not after_failure(v) for v in values
+        ):
+            return False
+    exits = [n for n in ast.walk(wrapper) if isinstance(n, ast.Return) and module.scope(n) is wrapper]
+    return any(not after_failure(n) for n in exits) and all(
+        after_failure(n) or n is statement or isinstance(kept, ast.Name) and isinstance(n.value, ast.Name)
+        and n.value.id == kept.id and _follows(module, statement, n)
+        for n in exits
+    )
+
+
+def _follows(module: Module, statement: ast.stmt, later: ast.Return) -> bool:
+    """Whether a return comes after a statement, and not in a `finally`, where it would also hide errors."""
+    child: ast.AST = later
+    for parent in module.ancestors(later):
+        if isinstance(parent, _TRIES) and child in parent.finalbody:
+            return False
+        child = parent
+    return later.lineno > statement.lineno
+
+
+def _is_generator(module: Module, function: ast.AST) -> bool:
+    return any(isinstance(n, (ast.Yield, ast.YieldFrom)) and module.scope(n) is function for n in ast.walk(function))
 
 
 def _caller_handling(values: Values, module: Module, function: ast.AST, depth: int) -> int:
@@ -584,7 +727,11 @@ def _caller_handling(values: Values, module: Module, function: ast.AST, depth: i
     if key not in kept:
         result = Handling.UNKNOWN
         # A decorator may handle failures or register a framework route.
-        calls = values.calls_of(function) if depth < _MAX_CALLERS_UP else None
+        around = _decorator_handling(values.project, module, function)
+        if around and function in _leaving(values):
+            around = None
+        follow_up = around is not None and depth < _MAX_CALLERS_UP
+        calls = values.calls_of(function, decorated=True) if follow_up else None
         if calls is not None and calls.known:
             when = when_called(module, function)
             results = {_handling(values, m, c, when, depth + 1) for m, c in calls.known}
@@ -595,8 +742,24 @@ def _caller_handling(values: Values, module: Module, function: ast.AST, depth: i
                 for m, c in calls.possible
             ):
                 result = Handling.UNKNOWN
+        for local in around or ():
+            result = _with_what_follows(local, result)
         kept[key] = result
     return kept[key]
+
+
+def _leaving(values: Values) -> set[ast.AST]:
+    """Functions that may return a coroutine to callers that cannot be seen, if the client is an async one.
+
+    It fails where it is awaited, which is outside any decorator, so what a decorator does proves nothing.
+    """
+    if values.project.leaving is None:
+        found: set[ast.AST] = set()
+        for node, when, module in ((*start(call), call.module) for call in values.project.calls):
+            if when is When.PERHAPS_AWAITED:
+                found |= follow(values, module, node, When.AWAITED, lambda step: {step.leaves} - {None}, "leaving")
+        values.project.leaving = found
+    return values.project.leaving
 
 
 def _unhandled_stream(values: Values, call: AICall) -> tuple[bool, bool]:
@@ -780,7 +943,7 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
                     values, call.module, [layer for layer in call.settings if layer is not created], CHAT_TOKENS
                 )[0].state
                 if state in (State.MISSING, State.UNKNOWN):
-                    reason = _CREATED_ELSEWHERE if created is None else _PASSED_IN
+                    reason = _why_untraced(call.target) if created is None else _PASSED_IN
                     unchecked.append(Unchecked(3, call.module.rel, call.node.lineno, reason))
         if call.target.api != "sdk" or call.kind not in SDK_TOKEN_OPTIONS:
             continue
@@ -1249,7 +1412,9 @@ def check_step_limits(project: Project, values: Values) -> list[Finding]:
         kinds = {steps for _, steps in runs}
         if runs and not kinds & {Steps.MISSING, Steps.UNKNOWN}:
             continue
-        fix = 'Pass config={"recursion_limit": 25} when running it, or add ModelCallLimitMiddleware(run_limit=10).'
+        fix = 'Pass config={"recursion_limit": 25} when running it.'
+        if (module.qualname(node.func) or "").endswith(".create_agent"):  # the only one that takes middleware
+            fix = fix[:-1] + ", or add ModelCallLimitMiddleware(run_limit=10)."
         if agent.api == "graph":
             text = "No step limit is set for this graph. If it can loop, LangGraph's default allows about 10,000 steps (1.3.6)."
         elif stops is Stops.ONLY_REFUSES:
