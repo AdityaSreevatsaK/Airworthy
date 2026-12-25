@@ -15,7 +15,8 @@ MARKER = '<meta name="generator" content="Airworthy">'
 _CSS = """
 :root{--ink:#1c2733;--soft:#5a6875;--line:#dde3e9;--bg:#f4f6f8;--card:#fff}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif;
+overflow-wrap:break-word}
 main{max-width:940px;margin:0 auto;padding:32px 20px 56px}
 h1{font-size:1.05rem;margin:0;color:var(--soft);font-weight:600}
 h2{font-size:1.2rem;margin:36px 0 12px}
@@ -37,10 +38,14 @@ table{width:100%;border-collapse:collapse;background:var(--card);border:1px soli
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--soft);font-weight:600}
 code{font-family:Consolas,monospace;font-size:.88rem;overflow-wrap:anywhere}
+.places th:first-child{width:32%}
+.places td:last-child{overflow-wrap:anywhere}
 .tag{display:inline-block;padding:1px 8px;border-radius:99px;font-size:.78rem;font-weight:600;color:#fff;white-space:nowrap}
 .critical,.high{background:#b3261e}.medium{background:#a86400}.low{background:#5a6875}
 .ok{color:#1b7f4b;font-weight:600}.bad{color:#b3261e;font-weight:600}
-@media(max-width:600px){.hero{flex-direction:column;align-items:flex-start}}
+@media(max-width:600px){.hero{flex-direction:column;align-items:flex-start}
+.places,.places tbody,.places tr,.places td{display:block}.places tr:first-child{display:none}
+.places tr{padding:10px;border-bottom:1px solid var(--line)}.places td{padding:2px 0;border:0}}
 @media print{body{background:#fff}main{padding:0}}
 """
 
@@ -56,7 +61,7 @@ def render(result: ScanResult) -> str:
     badge = f'<div class="badge {grade.letter}">{grade.letter}</div>' if graded else '<div class="badge none">Not graded</div>'
     score = f"Score {grade.score} out of 100. " if graded else ""
     notes = "".join(f'<p class="note">{e(n)}</p>' for n in coverage_notes(result))
-    unread = "".join(f"<li><code>{e(s.rel)}</code>: {e(s.error)}</li>" for s in result.unread)
+    unread = "".join(f"<li><code>{_breakable(e(s.rel))}</code>: {e(s.error)}</li>" for s in result.unread)
     skipped = f"<p class=soft>Folders skipped: {e(', '.join(result.skipped_dirs))}.</p>" if result.skipped_dirs else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">{MARKER}
@@ -86,6 +91,11 @@ and any other high or critical finding, even a possible one, to B.
 Anything that could not be checked costs nothing, but limits it to B.</p>
 </main></body></html>
 """
+
+
+def _breakable(escaped_path: str) -> str:
+    """Let a long path wrap between names or words, not in the middle of one. Takes escaped text."""
+    return escaped_path.replace("/", "/<wbr>").replace("_", "_<wbr>")
 
 
 def _top_risks(groups: list[tuple[int, list[Finding]]]) -> str:
@@ -140,13 +150,13 @@ def _unchecked(result: ScanResult, e) -> str:
     if not result.unchecked:
         return ""
     rows = "".join(
-        f"<tr><td><code>{e(place)}</code></td><td>{e(text)}</td></tr>"
+        f"<tr><td><code>{_breakable(e(place))}</code></td><td>{e(text)}</td></tr>"
         for place, text in unchecked_places(result.unchecked)
     )
     return (
         "<h2>Could not be checked</h2><p>These are out of sight, so they are neither gaps nor passes. "
         "A developer should check them.</p>"
-        f"<table><tr><th>Where</th><th>What, and why</th></tr>{rows}</table>"
+        f'<table class="places"><tr><th>Where</th><th>What, and why</th></tr>{rows}</table>'
     )
 
 
@@ -156,11 +166,11 @@ def _details(groups, e) -> str:
         for f in group:
             unsure = "<br>possible" if f.possible else ""
             rows.append(
-                f"<tr><td><code>{e(f.file)}:{f.line}</code></td>"
+                f"<tr><td><code>{_breakable(e(f.file))}:{f.line}</code></td>"
                 f'<td><span class="tag {f.severity}">{f.severity}</span>{unsure}</td>'
                 f"<td><strong>{escape(f.rule.title)}</strong><br>{e(f.message)}<br>"
                 f'<span class="soft">Why it matters: {escape(f.rule.why)}</span><br>Fix: {e(f.fix)}</td></tr>'
             )
     if not rows:
         return ""
-    return f"<table><tr><th>Where</th><th>Severity</th><th>Finding</th></tr>{''.join(rows)}</table>"
+    return f'<table class="places"><tr><th>Where</th><th>Severity</th><th>Finding</th></tr>{"".join(rows)}</table>'
