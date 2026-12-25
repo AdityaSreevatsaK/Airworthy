@@ -63,6 +63,8 @@ def test_ordinary_text_and_sample_keys_are_not_keys(tmp_path, text):
     "secret = 'projects/12345/secrets/openai-key/versions/3'", "api_key = '/shop/prod/openai/api_key'",
     "api_key = 'X-Goog-Api-Key'", "api_key = 'token-abc123'", "api_key = 'sk-1234'", "api_key = 'lm_studio'",
     "api_key = 'no_key'", "api_key = 'fake-key'", "api_key = 'undefined'", "secret = '[REDACTED]'",
+    "L = ('OPENAI_API_KEY=', 'ANTHROPIC_API_KEY=', 'AWS_SECRET_ACCESS_KEY=', 'AWS_SESSION_TOKEN=', 'REGION=')",
+    "L = ('OPENAI_API_KEY:', 'GROQ_API_KEY:')", "L = ('password=', 'db_password=', 'openai_api_key=', 'groq_api_key=')",
     "api_key = 'not-needed-for-the-demo'", "U = 'http://localhost:8000?email=demo@shop.example'",
 ])
 def test_values_that_are_not_secrets(tmp_path, code):
@@ -76,6 +78,7 @@ def test_values_that_are_not_secrets(tmp_path, code):
     f"api_key: str = Field(default='{VALUE}')", f"api_key = '{VALUE}' if DEBUG else load()",
     f"p.add_argument('--api-key', default='{VALUE}')", f"API_KEYS = ['{VALUE}']", f"API_KEY_PROD = '{VALUE}'",
     f"OPENAI_API_KEY_2 = '{VALUE}'", f"H = {{'Authorization': '{VALUE}'}}", f"if password == '{VALUE}': pass",
+    f"L = ('OPENAI_API_KEY=', 'GROQ_API_KEY=', '{VALUE}')", f"api_key = '{VALUE}='", "password = 'sunshine='",
     "password = 'hunter2'", "password = 'Summer2024'", "password = 'Your$ecret91x'", "api_key = 'k9Example7Zq81LmTt'",
     f"U = 'https://hooks.slack.com/services/T0{HEX[:8].upper()}/B0{HEX[8:16].upper()}/{MIXED[:24]}'",
     f"U = 'https://user:{VALUE}@shop.example/?email=demo@shop.example'",

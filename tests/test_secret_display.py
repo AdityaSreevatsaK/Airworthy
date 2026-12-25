@@ -27,6 +27,7 @@ SPELLINGS = {
     "comment": f"# thing = '{START}'\n#    '{END}' or '{HEX}'",
     "short password": f"password = '{PASSWORD}'",
     "split password": f"password = ('{PASSWORD[:4]}'\n    '{PASSWORD[4:]}')",
+    "after labels": f"thing = ('OPENAI_API_KEY=', 'GROQ_API_KEY=', '{PASSWORD}')",
     "address": f"thing = f'postgres://{{user}}:{PASSWORD}@db/x'",
 }
 
@@ -89,6 +90,8 @@ def test_words_labels_and_skipped_folders_in_the_report(app):
     ("DB = f'postgres://{user}:{password}@{host}'", []),
     ("# sk-your-FAKE-key-000000000000", [(1, False)]),
     (f"K = '{START}' + '{END}'", [(1, False)]),
+    (f"K = ['OPENAI_API_KEY=', '{KEY}']", [(1, False)]),
+    (f"K = 'OPENAI_API_KEY={KEY}'", [(1, False)]),
     ("DB = 'postgres://admin:hunter2pw@db.example.org/x'", [(1, True)]),
     ("OPENAI_KEY = 'abcd1234efgh5678'", [(1, True)]),
     ("openai_token = 'abcd1234efgh5678'", [(1, True)]),
