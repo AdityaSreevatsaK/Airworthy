@@ -811,6 +811,24 @@ def answer(s):
     return {'a': [p for p in parts]}
 RUN
 graph.invoke(q)
+#: ok a decorated node, handled where the graph is run
+def timed(run):
+    def inner(*args): return run(*args)
+    return inner
+@timed
+def answer(s): return {'a': llm.invoke(s)}
+RUN
+try: graph.invoke(q)
+except Exception: print('sorry')
+#: possible a decorated node only returns code that calls the AI later
+def timed(run):
+    def inner(*args): return run(*args)
+    return inner
+@timed
+def answer(s): return {'a': lambda: llm.invoke(s)}
+RUN
+try: graph.invoke(q)
+except Exception: print('sorry')
 #: unchecked what the node calls is out of sight
 def make(run):
     def answer(s):
