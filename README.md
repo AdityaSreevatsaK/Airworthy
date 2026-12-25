@@ -11,7 +11,7 @@ It supports the OpenAI SDK, the Groq SDK and LangChain (including LangGraph agen
 
 ## Setup
 
-Needs Python 3.10 or later.
+Needs Python 3.11 or later.
 
 ```
 python -m venv .venv
@@ -213,3 +213,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - SpecDetect4LLM: research on detecting code smells in applications that use LLMs
   ([arXiv 2512.18020](https://arxiv.org/abs/2512.18020),
   [arXiv 2605.22976](https://arxiv.org/abs/2605.22976)).
+
+## Licence
+
+[MIT](LICENSE).
