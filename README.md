@@ -93,6 +93,15 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
   "possible". Placeholders, such as `api_key="ollama"` for a local server, are not reported.
 - **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
   is reported but not shown.
+- **Rule 8:** a LangGraph graph is reported, as "possible", unless it can be seen that it never leads
+  back to an earlier node. For that, all of these have to hold:
+  - the graph is built in one function or file, which only adds to it and compiles it
+  - no edge is added under a condition, and every destination is written out where the edge is added,
+    or returned as plain text by a path function in the same file
+  - every node is a lambda or an undecorated function of the project, and returns only a dictionary
+    or plain value written in place, so it cannot return a `Command`
+  - the app does not call `invoke`, `stream` or similar on an object from a package that Airworthy does
+    not know, because that may be a graph that chooses where the outer one goes next.
 
 ### Supported LangChain models
 
@@ -218,7 +227,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - `source.py` reads the files, and `analysis.py` finds AI calls. `later.py` follows coroutines and
   streams to where they are awaited or read.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
-  settings, `deadlines.py` for limits set around a call and `loops.py` for agent loops.
+  settings, `deadlines.py` for limits set around a call, `loops.py` for hand-written agent loops and
+  `graphs.py` for LangGraph graphs.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.

@@ -21,6 +21,7 @@ from .analysis import (
 )
 from .deadlines import Deadlines
 from .findings import Edit, Finding, Unchecked
+from .graphs import Graphs
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
 from .loops import Ends, Loop, is_endless, loop_ends, loop_test
 from .values import MISSING, Option, Values
@@ -1363,6 +1364,7 @@ def _stops(item: ast.Call | None) -> Stops:
     return Stops.YES if setting(item, ("tool_name",)) in (State.MISSING, State.NONE) else Stops.MAYBE
 
 
+_LONGEST_WAY = 80  # characters of node names shown for a loop
 _NO_PRACTICAL_LIMIT = "about 10,000 steps (LangChain 1.7.1, LangGraph 1.3.6), which is no practical limit."
 
 
@@ -1380,6 +1382,7 @@ def _run_by_executor(project: Project) -> set[ast.Call]:
 
 def check_step_limits(project: Project, values: Values) -> list[Finding]:
     findings = []
+    graphs = Graphs(project)
     users = _calls_by_origin(project)
     stepped = _run_by_executor(project)
     for agent in project.agents:
@@ -1399,6 +1402,9 @@ def check_step_limits(project: Project, values: Values) -> list[Finding]:
         stops = _middleware_stops(module, keyword(node, "middleware"))
         if stops is Stops.YES:
             continue
+        loop = graphs.loop(module, node) if agent.api == "graph" else None
+        if loop == []:
+            continue
         runs = [(call, _step_limit(values, call)) for call in users[node]]
         for call, steps in runs:
             if steps is Steps.LOST:
@@ -1415,7 +1421,14 @@ def check_step_limits(project: Project, values: Values) -> list[Finding]:
         fix = 'Pass config={"recursion_limit": 25} when running it.'
         if (module.qualname(node.func) or "").endswith(".create_agent"):  # the only one that takes middleware
             fix = fix[:-1] + ", or add ModelCallLimitMiddleware(run_limit=10)."
-        if agent.api == "graph":
+        if loop:
+            way = " -> ".join(loop)
+            text = (
+                f"The edges of this graph lead back to an earlier node{f' ({way})' if len(way) <= _LONGEST_WAY else ''}, "
+                "and no step limit is set for it. LangGraph's default allows about 10,000 steps (1.3.6). If the graph "
+                "counts its own turns and stops, that is a limit too."
+            )
+        elif agent.api == "graph":
             text = "No step limit is set for this graph. If it can loop, LangGraph's default allows about 10,000 steps (1.3.6)."
         elif stops is Stops.ONLY_REFUSES:
             text = (

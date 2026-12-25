@@ -3,7 +3,7 @@
 Last updated 25 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app). All 501 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
+the tidy app). All 534 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
 set described below.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -60,8 +60,6 @@ AI calls:
   checked". If the subclass is in another file, a LangChain model's calls can be missed completely.
 - With an annotated parameter, `client or OpenAI(timeout=20)` is also listed as "could not be
   checked".
-- LangGraph graphs built in one chain, as in `StateGraph(...).add_node(...).compile()`, are not
-  recognised, so a missing step limit is not reported.
 - In a file that imports `openai`, a database call such as `survey.responses.create(...)` is taken
   for an AI call.
 - LangChain tools, such as `TavilySearch(...).invoke(q)`, are listed as AI calls that could not be
@@ -85,8 +83,14 @@ Rules:
   to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
   arguments, retries, or runs the function only under a condition. So do calls inside a lambda or
   generator expression in any decorated function, even one that is used up before the function ends.
+  Errors handled inside the nodes of a LangGraph graph are not credited to `graph.invoke(...)`, so
+  that call is still reported. An AI call in a node stays "possible" even if errors are caught where
+  the graph is run.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
-  `logger.warn(...)` does not count.
+  `logger.warn(...)` does not count. Logging inside the nodes of a LangGraph graph is not credited to
+  `graph.invoke(...)`, so that call is still reported. Tracing that is switched on once for a whole
+  app, as with the OpenInference and OpenTelemetry instrumentors for LangChain, OpenAI and Groq, is
+  not recognised. The calls it records are still reported.
 - **Secrets (5):**
   - A key in a plain name such as `KEY` is missed if the name is assigned twice or the key is read
     from a dictionary, unless it has a known format.
@@ -98,7 +102,15 @@ Rules:
     text, as in `"OPENAI_API_KEY=..."`, is reported only if it has a known format.
 - **Model names (7):** a name passed as an argument to the project's own functions is not followed.
   For models of other providers, only names given as `model`, `model_name` or `model_id` count.
-- **Agent loops (8):** functions that call themselves are not checked.
+- **Agent loops (8):** functions that call themselves are not checked. For LangGraph graphs:
+  - One that cannot loop is still reported, as "possible", if something the check needs is not written
+    in place. Common cases are destinations kept in a constant or worked out, a graph that is built in
+    one chain, kept on `self` or returned by a function before it is compiled, methods or chains used
+    as nodes, and nodes that return the result of another function.
+  - One that does lead back is reported even if a counter in the state stops it.
+  - One that can loop is missed if a node calls a function of an installed package that itself runs a
+    graph and sends the outer graph elsewhere, or if such a package puts a `Send` in the state for a
+    path function to return. It is also missed if another file replaces a node with `setattr`.
 - **Personal data (9):** streamed chunks, printed answers and text rewritten by another function are
   not followed.
 - **Answer tests (10):** tests that go through a web endpoint are not recognised, so the finding
