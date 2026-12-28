@@ -2507,6 +2507,11 @@ class Project:
             if taken is None:
                 return None
             places.append((near, function, taken.arg))
+            if any(isinstance(r, ast.Name) and r.id == taken.arg for r in near.returned.get(function, ())):
+                onward = self._goes_to(module, call)  # the function hands the client back
+                if onward is None:
+                    return None
+                places += onward
         return places
 
     def _functions_run(self, module: Module, func: ast.expr) -> list[tuple[Module, ast.AST, bool]] | None:

@@ -116,6 +116,7 @@ def ask(client, q):
     ("def go(client: Anthropic): run(client.messages)", True),
     ("def go(client: Anthropic): client.post('/v1/messages', body={})", True),
     ("def go(client: Anthropic): forward(client)", True),
+    ("def go(client: Anthropic): run(keep(client))", True),
     ("class A:\n    def __init__(self, c: Anthropic): self.c = c\n    def go(self): run(self.c)", True),
     ("class A:\n    client: Anthropic\n    def go(self): run(self.client)", True),
     ("def go(client: Anthropic, q): return ask(client, q)", False),

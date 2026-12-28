@@ -3,7 +3,7 @@
 Last updated 29 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 638 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
+the tidy app), and all 639 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
 the version of 25 December 2026. It has not been run on this version.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -57,7 +57,8 @@ AI calls:
   package, is not listed.
 - A file that names an Anthropic client only as a type is listed if it passes the object somewhere
   that cannot be followed. It is not listed if another call or client in the same file is followed,
-  or if a different file takes the object from a variable or attribute and passes it on.
+  if a different file takes the object from a variable or attribute and passes it on, or if a method
+  hands back a client it stored and the caller passes that on.
 - The results of an Anthropic message batch are not followed, so requests in it that fail are not
   mentioned.
 - If a client of one of these libraries is created in one project file and used in another, the
