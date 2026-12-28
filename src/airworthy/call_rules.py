@@ -17,7 +17,7 @@ from weakref import WeakKeyDictionary
 
 from .analysis import (
     AICall, Also, Binding, FUNCTIONS, RUN_METHODS, SDK_TOKEN_OPTIONS, SERVER_OPTIONS, Module, Project, State, Target,
-    attr_name, dict_value, is_none, keyword, method_of, not_supported, setting,
+    _OTHER_PROVIDER, _init_model_library, attr_name, dict_value, is_none, keyword, method_of, not_supported, setting,
 )
 from .deadlines import Deadlines
 from .findings import Edit, Finding, Unchecked
@@ -84,8 +84,21 @@ _MAYBE_LIMITED = "a time limit is set around a call that may be to this code, or
 _SERVICE_DEFAULT = "the older completions API applies a default that the library does not state"
 
 
-def _hidden_agent_models(project: Project, rule_id: int) -> list[Unchecked]:
-    """Agents given a model, by variable, whose settings are out of sight."""
+def _names_other_provider(values: Values, module: Module, model: ast.expr) -> bool:
+    """Whether a variable holds the name of a model that is not known to be from OpenAI or Groq."""
+    names = values.written(module, model)
+    return bool(names) and all(
+        found is not None and isinstance(found[1], ast.Constant) and isinstance(found[1].value, str)
+        and _init_model_library(ast.Call(func=model, args=[found[1]], keywords=[])) is None
+        for found in names
+    )
+
+
+def _hidden_agent_models(project: Project, rule_id: int, values: Values) -> list[Unchecked]:
+    """Agents given a model, by variable, whose settings are out of sight.
+
+    Project lists the ones given another provider's model by name in the call itself.
+    """
     hidden = []
     for agent in project.agents:
         assert agent.origin is not None and agent.module is not None
@@ -97,6 +110,8 @@ def _hidden_agent_models(project: Project, rule_id: int) -> list[Unchecked]:
         other = not_supported(project.unsupported_models(agent.module, model))
         if untraced or other or Also.PASSED_IN in target.also:
             reason = other or (_AGENT_MODEL if untraced else _PASSED_IN)
+            if reason == _AGENT_MODEL and _names_other_provider(values, agent.module, model):
+                reason = _OTHER_PROVIDER
             hidden.append(Unchecked(rule_id, agent.module.rel, agent.origin.lineno, reason))
     return hidden
 
@@ -232,7 +247,7 @@ def _calls_through(project: Project, users: dict[ast.Call, list[AICall]]) -> dic
 
 def check_timeouts(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
     findings: list[Finding] = []
-    unchecked = _hidden_agent_models(project, 1)
+    unchecked = _hidden_agent_models(project, 1, values)
     users = _calls_by_origin(project)
     deadlines = Deadlines(values)
     limited = {call: deadlines.covers(call) for call in project.calls}
@@ -913,7 +928,7 @@ def _old_name(call: ast.Call, name: str, option: Option) -> str:
 
 def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
     findings: list[Finding] = []
-    unchecked = _hidden_agent_models(project, 3)
+    unchecked = _hidden_agent_models(project, 3, values)
     users = _calls_by_origin(project)
 
     def add(module: Module, node: ast.Call, name: str, names, option: Option, possible: bool, manual: str) -> None:
