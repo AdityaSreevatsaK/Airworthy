@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 
+PYTHON_SUFFIXES = (".py", ".pyw")  # .pyw is for Windows apps without a console
 SKIPPED_DIRS = {
     "venv", "node_modules", "__pycache__", "site-packages",
     "build", "dist", "__pypackages__",
@@ -20,7 +21,7 @@ MAX_BYTES = 2_000_000
 TEST_DIRS = {"test", "tests"}
 # Names used for tests, but also by apps: app/evaluation/grader.py, test_drive_booking.py.
 _MAYBE_TEST_DIRS = {"eval", "evals", "evaluation", "evaluations"}
-_MAYBE_TEST_FILE = re.compile(r"^(test_.*|.*_test|tests|evals?_.*|.*_evals?|evals?)\.py$")
+_MAYBE_TEST_FILE = re.compile(r"^(test_.*|.*_test|tests|evals?_.*|.*_evals?|evals?)\.pyw?$")
 EVAL_LIBRARIES = {
     "deepeval", "ragas", "openevals", "agentevals", "autoevals", "inspect_ai", "trulens", "trulens_eval", "promptfoo",
 }
@@ -28,6 +29,16 @@ EVAL_LIBRARIES = {
 _EVAL_TOOLS = re.compile(r"(langsmith\.(a?evaluate\w*|evaluation|testing|test|unit|expect)|langchain\.evaluation)(\.|$)")
 # What a folder that holds a whole project usually has.
 _PROJECT_MARKS = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", ".git", "tests", "test", "evals")
+
+
+def is_python_name(name: str) -> bool:
+    """Whether a file name is that of Python code, in capitals or not."""
+    return name.lower().endswith(PYTHON_SUFFIXES)
+
+
+def module_name(rel: str) -> str:
+    """The dotted name of a Python file: `shop.app` for shop/app.py and shop/app.pyw."""
+    return rel.rpartition(".")[0].replace("/", ".")
 
 
 @dataclass
@@ -127,7 +138,7 @@ def find_python_files(root: Path) -> Listing:
         subfolders[:] = keep
         for name in sorted(names):
             path = os.path.join(folder, name)
-            if name.endswith(".py"):
+            if is_python_name(name):
                 if os.path.islink(path):
                     found.links.append(relative(path))
                 else:
