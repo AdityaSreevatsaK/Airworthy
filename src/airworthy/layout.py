@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .analysis import SUPPORTED_PACKAGES, Module, Project
+from .source import PYTHON_SUFFIXES
 
 HELPER_NAME = "airworthy_log"
 _HELPER_FILE = f"{HELPER_NAME}.py"
@@ -32,6 +33,9 @@ class HelperPlace:
 def place_helper(project: Project, module: Module, root: Path) -> HelperPlace | None:
     """Return where to put the helper for this file, or None when it is not clear."""
     folder = module.source.path.parent
+    if module.source.path.suffix not in PYTHON_SUFFIXES:  # only Windows can import bot.PY, so imports prove little
+        runs = folder == root or _is_script(module)
+        return _beside(folder) if runs and not _relative_level(module) else None
     packaged = _is_package(folder)
     own, conditional = _own_roots(project, module, root)
     used = _roots_used_by_others(project, module, root)
@@ -81,7 +85,7 @@ def _beside(folder: Path) -> HelperPlace:
 
 
 def _is_package(folder: Path) -> bool:
-    return (folder / "__init__.py").exists()
+    return _module_file(folder, "__init__") is not None
 
 
 def _top_package(folder: Path) -> Path:
@@ -130,8 +134,8 @@ def _roots_used_by_others(project: Project, module: Module, root: Path) -> set[P
                 or _is_package(base / first) and path.is_relative_to(base / first)
             }
             # Tests often import from a source folder that is not above them.
-            parts = Path(*name.split(".")).with_suffix(".py").parts
-            if not found and first not in _LIBRARIES and path.parts[-len(parts):] == parts:
+            parts = tuple(name.split("."))
+            if not found and first not in _LIBRARIES and path.with_suffix("").parts[-len(parts):] == parts:
                 roots.add(path.parents[len(parts) - 1])
     return roots
 
@@ -154,7 +158,13 @@ def _roots_for(project: Project, user: Module, name: str, root: Path) -> set[Pat
 
 def _file_for(base: Path, name: str) -> Path | None:
     path = base.joinpath(*name.split("."))
-    for target in (path / "__init__.py", path.parent / f"{path.name}.py"):
+    return _module_file(path, "__init__") or _module_file(path.parent, path.name)
+
+
+def _module_file(folder: Path, name: str) -> Path | None:
+    """The file that an import finds. On Windows this includes bot.pyw, and bot.PY because case is ignored."""
+    for suffix in PYTHON_SUFFIXES:
+        target = folder / f"{name}{suffix}"
         if target.is_file():
             return target
     return None
@@ -162,7 +172,7 @@ def _file_for(base: Path, name: str) -> Path | None:
 
 def _wraps_library(project: Project, path: Path, name: str) -> bool:
     """Whether redis.py itself imports redis, so that the name must mean the library."""
-    return path.name != "__init__.py" and any(
+    return path.stem != "__init__" and any(
         imported.split(".")[0] == name
         for m in project.modules if m.source.path == path
         for node in ast.walk(m.tree) for imported in _absolute_names(node)

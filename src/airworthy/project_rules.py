@@ -18,7 +18,7 @@ from .privacy import (
     is_distinctive, is_secret_name, loosely_named_values, mask, may_be_secret_name, name_of, named_values,
     personal_kinds, secret_kind, shared_secret_parts, words,
 )
-from .source import SourceFile, is_eval_tool
+from .source import SourceFile, is_eval_tool, module_name
 
 
 def check_project(project: Project, partial: bool = False) -> list[Finding]:
@@ -140,7 +140,7 @@ class _File:
     def __init__(self, source: SourceFile):
         assert source.tree is not None
         self.source = source
-        self.module = source.rel.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+        self.module = module_name(source.rel).removesuffix(".__init__")
         self.strings = Strings(source.tree)
         self.classes = {"self", "cls"}
         self.imports: dict[str, tuple[str, str]] = {}  # name used here: module, and name in that module
