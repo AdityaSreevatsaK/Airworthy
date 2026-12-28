@@ -184,7 +184,9 @@ These are listed for you to change by hand:
 - streaming calls and batches, although their client can still be given a timeout
 - clients that cannot be traced, or that may be either sync or async
 - token limits for Azure or custom servers
-- files whose import layout is unclear.
+- files whose import layout is unclear
+- logging for a file ending in `.PY` in a subfolder, unless it is run as a script, because only Windows
+  can import it.
 
 Read-only files, files in an encoding that cannot be written back exactly, and files with more than
 about 300 levels of nesting (such as 300 strings joined with `+`) are left alone. At about 3,000
@@ -194,12 +196,14 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 
 - It reads code; it does not observe the app. A good grade means these ten gaps were not found. It
   does not show that the app is secure, accurate or compliant.
-- Only Python files are read. Keys in `.env`, notebooks, YAML or version history are not found, and
-  settings made in gateways, proxies or environment variables are not seen.
+- Only Python files (`.py` and `.pyw`) are read. Keys in `.env`, notebooks, YAML or version history
+  are not found, and settings made in gateways, proxies or environment variables are not seen.
 - Only the OpenAI SDK, Groq SDK and LangChain are recognised, and only the LangChain models
-  [listed above](#supported-langchain-models) are fully checked. Calls through other libraries are
-  not mentioned, even in an app that also uses a supported one. The report lists files that import a
-  supported library but show no call that could be followed.
+  [listed above](#supported-langchain-models) are fully checked. Calls through `anthropic`,
+  `litellm`, `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon
+  Bedrock (`boto3`) are listed under "Could not be checked". Calls through any other library are not
+  mentioned. The report also lists files that import a supported library but show no call that could
+  be followed.
 - `**options` and clients passed in as parameters are listed as "could not be checked", even if the
   code that supplies them is in the same project. A call that takes `**options` may also turn
   streaming on without this being seen.
@@ -226,6 +230,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 
 - `source.py` reads the files, and `analysis.py` finds AI calls. `later.py` follows coroutines and
   streams to where they are awaited or read.
+- `other_libraries.py` finds AI calls made through libraries that are not supported.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
   settings, `deadlines.py` for limits set around a call, `loops.py` for hand-written agent loops and
   `graphs.py` for LangGraph graphs.

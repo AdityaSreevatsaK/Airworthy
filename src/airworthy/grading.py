@@ -54,7 +54,7 @@ def grade(
             + (" The grade cannot be higher than C." if ai_calls else "")
         )
     if ai_calls == 0:
-        found = "AI calls were found, but none could be followed" if unchecked else "No supported AI calls were found"
+        found = "The code uses AI, but no call could be checked" if unchecked else "No supported AI calls were found"
         if unread_files and not unchecked:
             found = "The code could not be read" if nothing_read else f"{found} in the code that could be read"
         return Grade(

@@ -1,17 +1,16 @@
 # Known issues and status
 
-Last updated 25 December 2026.
+Last updated 28 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app). All 534 tests pass, and so do all 25 scan cases and 16 fix cases in the acceptance
-set described below.
+the tidy app), and all 587 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
+the version of 25 December 2026. It has not been run on this version.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
 the project's own tests afterwards.
 
 The faults listed here before, which included fixes that broke apps and scans that hung, have been
-fixed. The items below are still open. The independent test cases are kept outside this
-repository.
+fixed. The items below are still open. The acceptance set is kept outside this repository.
 
 ## Fixes
 
@@ -46,16 +45,21 @@ Check any output before you share it. These can still be shown:
 
 AI calls:
 
-- Calls through libraries that are not supported, such as `anthropic` or `litellm`, are not
-  mentioned if the app also uses a supported one.
+- Calls through unsupported libraries are listed as "could not be checked" only for `anthropic`,
+  `litellm`, `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon
+  Bedrock through `boto3`. Other libraries are not mentioned.
+- If a client of one of these libraries is created in one project file and used in another, the
+  report lists the file that imports the library, not the call.
+- If one call to such a library in a file can be followed, others in that file that cannot be are not
+  mentioned.
 - App code in a file with a test-like name, such as `test_drive.py`, is treated as a test if it
   contains an `assert`. The report names the file if it makes AI calls.
 - A call made by handing the method to a helper, as in
   `helper(client.chat.completions.create, ...)`, is not checked. It is listed as "could not be
   checked".
-- Files ending in `.PY` or `.pyw` are ignored without a note.
-- `batch_as_completed`, `abatch_as_completed`, `stream_events` and `astream_log` on LangChain models
-  are neither checked nor listed.
+- `conftest.pyw` is not treated as a test file, so AI calls in it are checked as part of the app.
+- In a file that imports LangChain, a call such as `stream_events` on an object of unknown origin is
+  listed as "could not be checked", even if the object has nothing to do with AI.
 - A client created in a base class is not followed from its subclass. It is listed as "could not be
   checked". If the subclass is in another file, a LangChain model's calls can be missed completely.
 - With an annotated parameter, `client or OpenAI(timeout=20)` is also listed as "could not be
@@ -64,8 +68,6 @@ AI calls:
   for an AI call.
 - LangChain tools, such as `TavilySearch(...).invoke(q)`, are listed as AI calls that could not be
   checked.
-- An agent that uses another provider's model, as in `create_agent("claude-sonnet-4-5", ...)`, is
-  checked, but nothing says that its timeout and answer length limit were not.
 - Calls made directly on a LangChain model of another provider, as in `ChatOllama(...).invoke(q)` or
   `(prompt | ChatOllama(...)).invoke(q)`, are listed but not checked for error handling or logging.
   Older methods, such as `predict`, are not listed on these models.

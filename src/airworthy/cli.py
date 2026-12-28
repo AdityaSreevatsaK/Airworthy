@@ -14,6 +14,7 @@ from .fixer import KINDS, FixError, Plan, create_helper, diff, helper_text, make
 from .privacy import hide_in_source, one_line, redact
 from .report_text import clean_line
 from .scanner import ScanResult, scan
+from .source import is_python_name
 
 EXPLANATIONS = {
     "timeout": (
@@ -38,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if not args.path.exists():
         return _fail(f"path not found: {args.path}")
-    if args.path.is_file() and args.path.suffix != ".py":
+    if args.path.is_file() and not is_python_name(args.path.name):
         return _fail("PATH must be a folder or a Python file")
     try:
         return _scan(args) if args.command == "scan" else _fix(args)
