@@ -18,7 +18,7 @@ from .analysis import (
 # Names or assignments followed for one option before the rest are treated as out of sight.
 _MAX_STEPS = 200
 _MAX_NESTED = 4
-_TIMEOUT_PACKAGES = {"openai", "groq", "httpx", "httpx2"}
+_TIMEOUT_PACKAGES = {"openai", "groq", "anthropic", "httpx", "httpx2"}
 _LEAVES = (ast.Return, ast.Raise, ast.Continue, ast.Break)
 
 # Settings that clients and models read again for each call, so they can be changed after it is made.
@@ -577,10 +577,11 @@ class Values:
             for module in self.project.app_modules:
                 for node in module.nodes:
                     if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr in _CHANGEABLE:
-                        owner = self.project.resolve(module, node.value)
-                        if owner is not None and owner.origin is not None:
-                            place = module, node, getattr(module.parents[node], "value", None)
-                            self._changes.setdefault(owner.origin, []).append((owner.layers, place))
+                        place = module, node, getattr(module.parents[node], "value", None)
+                        owners = {o.origin: o for o in self.project.resolve_any(module, node.value)}
+                        for origin, owner in owners.items():
+                            if origin is not None:
+                                self._changes.setdefault(origin, []).append((owner.layers, place))
         found = self._changes.get(target.origin, []) if target.origin is not None else []
         # A copy made by with_options has its own settings, so a change to it does not reach the original.
         return [p for layers, p in found if p[1].attr == name and target.layers[:len(layers)] == layers]

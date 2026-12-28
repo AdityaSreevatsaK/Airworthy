@@ -6,7 +6,8 @@ confirmed by creating a request with a fake key and inspecting it before anythin
 
 Checked on 24 December 2026 with Python 3.12.4:
 openai 3.76.1, groq 1.7.0, langchain 1.7.1, langchain-core 1.9.6, langchain-openai 1.8.11,
-langchain-groq 1.2.1, langgraph 1.3.6. Defaults change between versions, so check again when
+langchain-groq 1.2.1, langgraph 1.3.6. Checked on 28 December 2026 with the same Python:
+anthropic 2.25.0, langchain-anthropic 1.9.3. Defaults change between versions, so check again when
 upgrading.
 
 ## Timeouts and retries
@@ -15,25 +16,49 @@ upgrading.
 |---|---|---|---|
 | `OpenAI`, `AsyncOpenAI` | 600 s, connect 5 s | 2 | 600 s (confirmed) |
 | `Groq`, `AsyncGroq` | 60 s, connect 5 s | 2 | 60 s (confirmed) |
+| `Anthropic`, `AsyncAnthropic` | 600 s, connect 5 s | 2 | 600 s (confirmed, sync and async) |
 | `ChatOpenAI` | none | 2 | none (confirmed, sync and async) |
 | `ChatGroq` | none | 2 | none (confirmed, sync and async) |
+| `ChatAnthropic` | none | 2 | none (confirmed: sync, async and both kinds of stream) |
 | LangChain `OpenAI`, `AzureOpenAI`, `OpenAIEmbeddings`, `AzureOpenAIEmbeddings` | none | 2 | none on the SDK client (confirmed, sync and async) |
 
-- Source: `openai/_constants.py`, `groq/_constants.py`.
-- In both SDKs an explicit `timeout=None`, on the client or on a call, switches the limit off.
+- Source: `openai/_constants.py`, `groq/_constants.py`, `anthropic/_constants.py`,
+  `langchain_anthropic/chat_models.py`.
+- In all three SDKs an explicit `timeout=None`, on the client or on a call, switches the limit off.
 - LangChain's `request_timeout` (alias `timeout`) defaults to `None` and is always passed to the
   SDK client. The SDK treats that as an explicit `None`, so its own default does not apply. This is
   why rule 1 rates LangChain higher than the plain SDKs.
 - `ChatOpenAI` also sets TCP keepalive options, which can detect a dead connection, and a
   120-second gap limit between chunks on async streams. Neither limits a slow but live request.
 - The SDK timeouts apply to each attempt and each wait for data, not to the whole call. "About 30
-  minutes" (OpenAI) and "about 3 minutes" (Groq) are three attempts at the default.
+  minutes" (OpenAI and Anthropic) and "about 3 minutes" (Groq) are three attempts at the default.
 - `timeout` is accepted by the client, `with_options` and each call. In LangChain it is accepted by
   the constructor, `init_chat_model`, `.bind()` and `invoke`.
 
+### Anthropic
+
+Confirmed with a fake key and a transport that answers inside the process:
+
+- While a streamed answer is read, the default wait for data is 300 s instead of 600 s
+  (`anthropic/_base_client.py`). An explicit timeout replaces both.
+- A call that is not streamed and has `max_tokens` above 21,333 raises `ValueError` ("Streaming is
+  required...") before anything is sent. The limit is lower, 8,192, for some Claude Opus 4 and 4.1
+  models. This check runs only while the client has the default timeout. With any explicit timeout,
+  on the client or the call, or with `None`, the request is sent. So once a fix adds a timeout, such
+  a call no longer fails at once, but may run into the time limit.
+- `ChatAnthropic` passes `timeout=None` to its client unless one is set, as `timeout` or
+  `default_request_timeout`. A timeout of 0 or less is ignored, and the SDK's 600 s applies.
+- An `http_client` with a timeout of its own is honoured if the model has none. With `client` or
+  `async_client`, the model's own timeout and retries are ignored and those of the client apply.
+  Rule 1 then says that the timeout could not be checked.
+- `ChatAnthropic` also stops an async stream if it does not open, or nothing arrives, for 120 seconds
+  (`stream_chunk_timeout`). Rule 1 does not count this, as for `ChatOpenAI`.
+
+`AnthropicBedrock`, `AnthropicVertex` and the other clients for clouds were not checked.
+
 ## Output token limits
 
-No limit is set by default in any of these clients, apart from the two noted below the table.
+No limit is set by default in the OpenAI and Groq clients, apart from the two noted below the table.
 
 | API | Parameter used in fixes | Also accepted |
 |---|---|---|
@@ -52,6 +77,15 @@ No limit is set by default in any of these clients, apart from the two noted bel
 - LangChain's `OpenAI` and `AzureOpenAI`, which use that API, set `max_tokens` to 256 themselves, so
   rule 3 does not apply to them.
 
+Rule 3 does not apply to Anthropic:
+
+- `messages.create`, `parse`, `stream` and `tool_runner` require `max_tokens`. Without it, `create`
+  raises `TypeError` before anything is sent (confirmed). So does `None`, while the client has its
+  default timeout. Each request in a batch needs a limit too.
+- `ChatAnthropic` fills in `max_tokens` if it is left out or `None`. It uses the model's own maximum
+  from the package's list, which is 64,000 or 128,000 for the models it knows, and 4,096 for any
+  other (confirmed).
+
 ## Other AI calls
 
 These calls are followed for timeouts, error handling and logging. They have no argument that limits
@@ -65,7 +99,13 @@ the length of an answer, so rule 3 leaves them alone. The signatures were read f
 - LangChain's `embed_query` and `embed_documents`, and their async forms
 
 A test checks that every method listed in `analysis.py` exists in the installed OpenAI library and
-accepts the limit that a fix would add.
+accepts the limit that a fix would add. Another checks the Anthropic methods, and that they require one.
+
+From anthropic 2.25.0, these are followed: `messages.create`, `parse` and `stream`, the same under
+`beta.messages`, `beta.messages.tool_runner`, and `messages.batches.create`. `count_tokens` and
+`models.list` generate nothing, so they are not counted as AI calls. This version has no
+`completions.create`. A call to it, to `beta.messages.thread`, or to managed agent sessions,
+deployments and dreams is listed as "could not be checked".
 
 ## Agent step limits
 
@@ -74,6 +114,7 @@ accepts the limit that a fix would add.
 | `langchain.agents.create_agent` | `recursion_limit` 9,999 (`langchain/agents/factory.py`) |
 | LangGraph graphs, `create_react_agent` | 10,007, or `LANGGRAPH_DEFAULT_RECURSION_LIMIT` |
 | Either of these in a batch, a chain, `with_fallbacks`, `astream_events` or `astream_log` | 25 (`langchain_core/runnables/config.py`) |
+| Anthropic's `tool_runner` | no limit unless `max_iterations` is set (`anthropic/lib/tools/_beta_runner.py`) |
 | `AgentExecutor` | Not checked: it is in `langchain-classic`, which was not installed |
 
 `langchain-core` fills in its own default of 25 when it prepares the config for a batch or for a

@@ -94,6 +94,8 @@ _MAX_USES = 200  # uses of one name looked at for a coroutine before it is treat
 
 def start(call: AICall) -> tuple[ast.AST, When]:
     """The expression that runs an AI call, and when it does."""
+    if call.kind == "tool runner":
+        return call.node, When.READ
     if call.target.api != "sdk":
         if call.method in LAZY_STREAMS | ASYNC_LAZY_STREAMS:
             return call.node, When.READ

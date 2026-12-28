@@ -1,9 +1,9 @@
 # Known issues and status
 
-Last updated 28 December 2026.
+Last updated 29 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 587 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
+the tidy app), and all 639 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
 the version of 25 December 2026. It has not been run on this version.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -27,6 +27,9 @@ fixed. The items below are still open. The acceptance set is kept outside this r
 - **New error after a token limit:** `chat.completions.parse` raises `LengthFinishReasonError` when
   an answer is cut off, and `except APIError` does not catch it. This was seen in the library's
   source, not in a real call.
+- **Long Anthropic calls:** the SDK refuses a call that is not streamed and has `max_tokens` above
+  21,333, but only while the client has its default timeout. After a timeout is added, the call is
+  sent, and may stop at that limit. Stream long answers.
 - **Answer text in a log:** a custom LangChain integration that puts text without spaces, such as a
   one-word answer, in `response_metadata["model_name"]` has it logged as the model name.
 
@@ -45,9 +48,19 @@ Check any output before you share it. These can still be shown:
 
 AI calls:
 
-- Calls through unsupported libraries are listed as "could not be checked" only for `anthropic`,
-  `litellm`, `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon
-  Bedrock through `boto3`. Other libraries are not mentioned.
+- Calls through unsupported libraries are listed as "could not be checked" only for `litellm`,
+  `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock through
+  `boto3`. Other libraries are not mentioned.
+- In a file that imports `anthropic`, `client.messages.create(**options)` on a client that cannot be
+  traced is taken for an AI call, even if it sends a text message through a library such as Twilio.
+- A file that names an OpenAI or Groq client only as a type, and passes the object on to another
+  package, is not listed.
+- A file that names an Anthropic client only as a type is listed if it passes the object somewhere
+  that cannot be followed. It is not listed if another call or client in the same file is followed,
+  if a different file takes the object from a variable or attribute and passes it on, or if a method
+  hands back a client it stored and the caller passes that on.
+- The results of an Anthropic message batch are not followed, so requests in it that fail are not
+  mentioned.
 - If a client of one of these libraries is created in one project file and used in another, the
   report lists the file that imports the library, not the call.
 - If one call to such a library in a file can be followed, others in that file that cannot be are not
@@ -79,7 +92,9 @@ AI calls:
 Rules:
 
 - **Timeouts (1):** `future.result(timeout=...)` is not recognised as a limit, so a missing timeout
-  is still reported.
+  is still reported. `ChatAnthropic(timeout=0)` counts as a limit, but the library ignores it and
+  waits up to 10 minutes. A limit on the `http_client` given to `ChatAnthropic` is credited to its
+  async calls too, which do not use it.
 - **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
   "possible" even if their errors are handled. Context managers from other packages are assumed not
   to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
@@ -89,10 +104,10 @@ Rules:
   that call is still reported. An AI call in a node stays "possible" even if errors are caught where
   the graph is run.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
-  `logger.warn(...)` does not count. Logging inside the nodes of a LangGraph graph is not credited to
-  `graph.invoke(...)`, so that call is still reported. Tracing that is switched on once for a whole
-  app, as with the OpenInference and OpenTelemetry instrumentors for LangChain, OpenAI and Groq, is
-  not recognised. The calls it records are still reported.
+  `logger.warn(...)` does not count. Logging inside the nodes of a LangGraph graph is not credited
+  to `graph.invoke(...)`, so that call is still reported. Tracing that is switched on once for a
+  whole app, as with the OpenInference and OpenTelemetry instrumentors for LangChain, OpenAI, Groq
+  and Anthropic, is not recognised. The calls it records are still reported.
 - **Secrets (5):**
   - A key in a plain name such as `KEY` is missed if the name is assigned twice or the key is read
     from a dictionary, unless it has a known format.
@@ -104,6 +119,7 @@ Rules:
     text, as in `"OPENAI_API_KEY=..."`, is reported only if it has a known format.
 - **Model names (7):** a name passed as an argument to the project's own functions is not followed.
   For models of other providers, only names given as `model`, `model_name` or `model_id` count.
+  Names inside the requests of an Anthropic message batch do not.
 - **Agent loops (8):** functions that call themselves are not checked. For LangGraph graphs:
   - One that cannot loop is still reported, as "possible", if something the check needs is not written
     in place. Common cases are destinations kept in a constant or worked out, a graph that is built in

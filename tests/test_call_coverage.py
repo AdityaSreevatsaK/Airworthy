@@ -7,9 +7,12 @@ import pytest
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import Runnable
+from anthropic import Anthropic
 from openai import OpenAI
 
-from airworthy.analysis import EMBED_METHODS, OLD_RUN_METHODS, RUN_METHODS, SDK_APIS, SDK_TOKEN_OPTIONS
+from airworthy.analysis import (
+    ANTHROPIC_APIS, EMBED_METHODS, OLD_RUN_METHODS, RUN_METHODS, SDK_APIS, SDK_TOKEN_OPTIONS,
+)
 from airworthy.cli import main
 from airworthy.later import ASYNC_LAZY_STREAMS, ASYNC_METHODS, LAZY_STREAMS
 from airworthy.report_html import render as render_html
@@ -73,7 +76,7 @@ def test_calls_that_are_followed_are_judged_by_the_rules_that_suit_them(check, c
     (SDK + "client.batches.create(input_file_id=f)", {1, 2, 3, 4}),
     ("import openai\nopenai.ChatCompletion.create(model='m', messages=[])", {1, 2, 3, 4}),
     ("def f(c: Known | None, q): return (c or Known(timeout=5)).moderations.create(input=q)", {1}),
-    ("from langchain.agents import create_agent\ncreate_agent('claude-sonnet-4-5')", {1, 3}),
+    ("from langchain.agents import create_agent\ncreate_agent('gemini-2.5-pro')", {1, 3}),
     (PROMPT + "for m in models: m.invoke(q)", {1, 2, 3, 4}),
 ])
 def test_calls_that_cannot_be_followed_are_listed_beside_ones_that_can(check, code, rules):
@@ -121,6 +124,8 @@ def show(answer: ChatCompletion, retriever, agent: Agent):
 def test_every_sdk_call_exists_and_accepts_the_limit_that_a_fix_would_add():
     client = OpenAI(api_key="not used")
     for path, methods in SDK_APIS.items():
+        if path in ANTHROPIC_APIS:
+            continue
         owner = client.beta if path[0] == "threads" else client
         for name in path:
             owner = getattr(owner, name)
@@ -129,6 +134,19 @@ def test_every_sdk_call_exists_and_accepts_the_limit_that_a_fix_would_add():
             assert set(SDK_TOKEN_OPTIONS.get(kind, ())) <= set(accepted), (path, method)
             if kind not in SDK_TOKEN_OPTIONS:
                 assert not any("tokens" in p for p in accepted), (path, method)
+
+
+def test_every_anthropic_call_exists_and_cannot_be_made_without_an_answer_length_limit():
+    client = Anthropic(api_key="not used")
+    for path, methods in ANTHROPIC_APIS.items():
+        for method, kind in methods.items():
+            for owner in [client.beta] if kind == "tool runner" else [client, client.beta]:
+                for name in path:
+                    owner = getattr(owner, name)
+                accepted = inspect.signature(getattr(owner, method)).parameters
+                assert "timeout" in accepted and kind not in SDK_TOKEN_OPTIONS, (path, method)
+                if path == ("messages",):  # a batch has the limit inside each of its requests
+                    assert accepted["max_tokens"].default is inspect.Parameter.empty, (path, method)
 
 
 def test_every_langchain_method_is_known_to_be_sync_async_or_read_later():
@@ -300,8 +318,8 @@ def test_a_graph_made_in_one_expression_or_by_a_function_needs_a_step_limit(chec
 @pytest.mark.parametrize("make, reason", [
     ("from langchain_ollama.llms import OllamaLLM\nllm = OllamaLLM(model='m')", "OllamaLLM is not a supported"),
     ("from langchain_community.llms import Ollama as Local\nllm = Local(model='m')", "Ollama is not a supported"),
-    ("from langchain_anthropic import ChatAnthropic\ndef make(): return ChatAnthropic(model='m')\nllm = make()",
-     "ChatAnthropic is not a supported"),
+    ("from langchain_anthropic import AnthropicLLM\ndef make(): return AnthropicLLM(model='m')\nllm = make()",
+     "AnthropicLLM is not a supported"),
     ("from shop.models import ChatOllama\nllm = ChatOllama(model='m')", "could not be traced"),
     ("from langchain_ollama import ChatOllama\nllm = ChatOllama(model='m') if local else load()", "could not be traced"),
 ])

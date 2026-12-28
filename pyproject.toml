@@ -17,9 +17,11 @@ dev = [
     "pytest",
     "openai",
     "groq",
+    "anthropic",
     "langchain",
     "langchain-openai",
     "langchain-groq",
+    "langchain-anthropic",
     "langgraph",
 ]
 
