@@ -53,9 +53,9 @@ AI calls:
 - A call made by handing the method to a helper, as in
   `helper(client.chat.completions.create, ...)`, is not checked. It is listed as "could not be
   checked".
-- Files ending in `.PY` or `.pyw` are ignored without a note.
-- `batch_as_completed`, `abatch_as_completed`, `stream_events` and `astream_log` on LangChain models
-  are neither checked nor listed.
+- `conftest.pyw` is not treated as a test file, so AI calls in it are checked as part of the app.
+- In a file that imports LangChain, a call such as `stream_events` on an object of unknown origin is
+  listed as "could not be checked", even if the object has nothing to do with AI.
 - A client created in a base class is not followed from its subclass. It is listed as "could not be
   checked". If the subclass is in another file, a LangChain model's calls can be missed completely.
 - With an annotated parameter, `client or OpenAI(timeout=20)` is also listed as "could not be
@@ -64,8 +64,6 @@ AI calls:
   for an AI call.
 - LangChain tools, such as `TavilySearch(...).invoke(q)`, are listed as AI calls that could not be
   checked.
-- An agent that uses another provider's model, as in `create_agent("claude-sonnet-4-5", ...)`, is
-  checked, but nothing says that its timeout and answer length limit were not.
 - Calls made directly on a LangChain model of another provider, as in `ChatOllama(...).invoke(q)` or
   `(prompt | ChatOllama(...)).invoke(q)`, are listed but not checked for error handling or logging.
   Older methods, such as `predict`, are not listed on these models.
