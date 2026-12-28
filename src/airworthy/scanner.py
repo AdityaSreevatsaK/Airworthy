@@ -9,6 +9,7 @@ from .analysis import Project
 from .call_rules import FixOptions, check_calls
 from .findings import Finding, Unchecked
 from .grading import Grade, grade
+from .other_libraries import find_other_libraries
 from .privacy import printable, redact
 from .project_rules import check_project, check_secrets
 from .source import Listing, SourceFile, find_python_files, is_part_of_a_project, load
@@ -50,6 +51,7 @@ def _check(
     secret_findings, secrets = check_secrets(sources)
     call_findings, unchecked = check_calls(project, options)
     unchecked += [Unchecked(rule, u.module.rel, u.node.lineno, u.reason) for u in project.unfollowed for rule in u.rules]
+    unchecked += find_other_libraries(sources)
     return project, [*call_findings, *secret_findings, *check_project(project, partial)], secrets, unchecked
 
 
