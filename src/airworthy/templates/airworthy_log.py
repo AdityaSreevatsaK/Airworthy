@@ -201,7 +201,7 @@ def _requested_model(func, kwargs):
     model = _model_name(kwargs.get("model"))
     client = _read(func, "__self__")
     if model is None and _is_langchain(client, "language_models", "BaseLanguageModel"):
-        model = _model_name(_read(client, "model_name"))
+        model = _model_name(_read(client, "model_name")) or _model_name(_read(client, "model"))
     return model
 
 
@@ -221,10 +221,12 @@ def _tokens(func, result):
     if _is_langchain(client, "runnables", "Runnable") and not _is_langchain(result, "messages", "AIMessage"):
         return None, None  # the result may be the answer itself, with a `usage` field of its own
     usage = _read(result, "usage") or _read(result, "usage_metadata")
-    return (
-        _first_int(usage, "prompt_tokens", "input_tokens"),
-        _first_int(usage, "completion_tokens", "output_tokens"),
-    )
+    input_tokens = _first_int(usage, "prompt_tokens", "input_tokens")
+    if input_tokens is not None and _first_int(usage, "prompt_tokens") is None:
+        # Anthropic counts the part of a prompt that is written to or read from its cache separately.
+        cached = ("cache_creation_input_tokens", "cache_read_input_tokens")
+        input_tokens += sum(_first_int(usage, name) or 0 for name in cached)
+    return input_tokens, _first_int(usage, "completion_tokens", "output_tokens")
 
 
 def _first_int(source, *names):
