@@ -2373,7 +2373,9 @@ class Project:
         for module in self.app_modules:
             if module in active:
                 continue
-            use = self._unusual_use(module) or _idle_import(module) if module not in listed else None
+            use = None
+            if module not in listed:
+                use = self._unusual_use(module) or _idle_import(module) or self._lost_client(module)
             if use is not None:
                 self.unfollowed.append(Unfollowed(module, use, SAFEGUARDS, _UNUSUAL))
             if use is not None or module in listed:
@@ -2391,6 +2393,187 @@ class Project:
             if dotted and _names_a_model(dotted) and not self._is_own(module, node) and not _only_a_type(module, node):
                 return node
         return None
+
+
+    def _lost_client(self, module: Module) -> ast.expr | None:
+        """The first use of an object typed as an Anthropic client that hands it to something not followed.
+
+        Project functions that it is passed to are followed too, so this is a list of names still to look at,
+        each with the use in this file that led there.
+        """
+        pending = [(module, scope, name, None) for scope, name in _typed_clients(module)]
+        seen: set[tuple[ast.AST, str]] = set()
+        while pending:
+            near, scope, name, start = pending.pop(0)
+            if (scope, name) in seen:
+                continue
+            seen.add((scope, name))
+            binding = near.binding_in(scope, name)
+            for node in near.nodes:
+                if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+                    continue
+                if binding is None or near.binding(node) is not binding:
+                    continue
+                further = self._goes_to(near, node)
+                if further is None:
+                    return start or node
+                pending += [(*place, start or node) for place in further]
+        return None
+
+    def _goes_to(self, module: Module, node: ast.AST) -> list[tuple[Module, ast.AST, str]] | None:
+        """The names that one use of a client passes it on to, or None if it cannot be followed from here."""
+        while True:
+            parent = module.parents[node]
+            if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+                return []  # something is put into a holder of clients
+            if isinstance(parent, ast.Attribute):
+                if parent.attr in _CLIENT_PARTS or parent.attr.startswith("with_"):
+                    node = parent
+                    continue
+                call = module.parents[parent]
+                called = isinstance(call, ast.Call) and call.func is parent
+                # An AI call is followed or listed by itself, and other attributes such as base_url hide nothing.
+                return None if called and parent.attr not in SDK_METHODS | _CLIENT_SETUP else []
+            if isinstance(parent, ast.Call) and parent.func is node:
+                if not (isinstance(node, ast.Attribute) and node.attr.startswith("with_")):
+                    return None
+                node = parent  # a copy with other settings, which is a client too
+            elif isinstance(parent, (ast.Call, ast.keyword, ast.Starred)):
+                call = parent if isinstance(parent, ast.Call) else module.parents[parent]
+                if not isinstance(call, ast.Call):
+                    node = parent
+                elif attr_name(call) == "cast":
+                    node = call
+                else:
+                    return self._passed_to(module, call, node if parent is call else parent)
+            elif isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node is parent.value:
+                targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+                return self._stored_in(module, targets)
+            elif isinstance(parent, ast.withitem):
+                return self._stored_in(module, [parent.optional_vars] if parent.optional_vars else [])
+            elif isinstance(parent, ast.IfExp) and node is parent.test:
+                return []
+            elif isinstance(parent, ast.Subscript) and node is parent.slice:
+                return []
+            elif isinstance(parent, (ast.Await, ast.BoolOp, ast.IfExp, ast.Subscript, *_COLLECTIONS)):
+                node = parent
+            elif isinstance(parent, _KEEPS_CLIENT):
+                return []
+            else:
+                return None
+
+    def _stored_in(self, module: Module, targets: list[ast.expr]) -> list[tuple[Module, ast.AST, str]] | None:
+        places = []
+        for target in targets:
+            while isinstance(target, ast.Subscript):
+                target = target.value
+            key = _binding_key(module, target)
+            if key is not None:
+                places.append((module, *_as_attribute(*key)))
+            elif not isinstance(target, ast.Attribute) or self._is_foreign(module, target):
+                return None
+        return places
+
+    def _passed_to(
+        self, module: Module, call: ast.Call, given_as: ast.AST
+    ) -> list[tuple[Module, ast.AST, str]] | None:
+        """The parameters that receive an argument, or None unless it goes to code of the project."""
+        if attr_name(call) in _ONLY_READ | {"isinstance", "hasattr", "id", "type"}:
+            return []
+        func = call.func
+        if attr_name(call) in ("append", "add") and isinstance(func, ast.Attribute):
+            return self._stored_in(module, [func.value])
+        if isinstance(given_as, ast.keyword):
+            index, word = None, given_as.arg
+        else:
+            func, args, _ = self._unwrapped(module, call)
+            index, word = next((i for i, arg in enumerate(args) if arg is given_as), None), None
+            if index is None or any(isinstance(arg, ast.Starred) for arg in args[: index + 1]):
+                return None
+        functions = self._functions_run(module, func)
+        if functions is None:
+            return None
+        places = []
+        for near, function, bound in functions:
+            spec = function.args
+            positional = [*spec.posonlyargs, *spec.args]
+            if bound and "staticmethod" not in map(_last_name, function.decorator_list):
+                positional = positional[1:]
+            if index is not None:
+                taken = positional[index] if index < len(positional) else spec.vararg
+            else:
+                named = [a for a in (*spec.args, *spec.kwonlyargs) if a.arg == word]
+                taken = named[0] if named else spec.kwarg if word is not None else None
+            if taken is None:
+                return None
+            places.append((near, function, taken.arg))
+        return places
+
+    def _functions_run(self, module: Module, func: ast.expr) -> list[tuple[Module, ast.AST, bool]] | None:
+        """The project's functions that a call may run, each with whether its first parameter is filled already.
+
+        The list is empty for a class that only stores what it is given, and None means other code.
+        """
+        owner = _class_around(module, func) if _follows_super(func) else module.owner(func)
+        if owner is not None:
+            line = self._line(owner) - ({owner} if _follows_super(func) else set())
+            methods = [(self.classes[c], m, True) for c in line if (m := method_of(c, func.attr)) is not None]
+            return methods or None
+        found = self._find(module, func)
+        if found is not None:
+            return [(*found, False)]
+        made = self._find(module, func, classes=True)
+        if made is not None:
+            near, owner = made
+            initial = method_of(owner, "__init__")
+            if initial is not None:
+                return [(near, initial, True)]
+            plain = all(_last_name(b) in _PLAIN_BASES or _last_name(b) in self.classes_named for b in owner.bases)
+            return [] if plain else None
+        if not isinstance(func, ast.Attribute) or not self._may_call(module, func, func.attr):
+            return None
+        for value in module.lookup(func.value):
+            if self._is_foreign(module, value.func if isinstance(value, ast.Call) else value):
+                return None  # an object of another package, whatever the project names its own methods
+        methods = [(m, f, True) for m, f in self.functions[func.attr] if isinstance(m.scope(f), ast.ClassDef)]
+        return methods or None
+
+
+def _as_attribute(scope: ast.AST, name: str) -> tuple[ast.AST, str]:
+    """A name in a class body is read as `self.name`."""
+    in_class = isinstance(scope, ast.ClassDef) and not name.startswith("self.")
+    return scope, f"self.{name}" if in_class else name
+
+
+def _typed_clients(module: Module) -> list[tuple[ast.AST, str]]:
+    """The parameters, variables and attributes whose type names an Anthropic client class."""
+    found = []
+    for node in module.nodes:
+        if isinstance(node, ast.AnnAssign):
+            key = _binding_key(module, node.target)
+            if key is not None and _names_anthropic_client(module, node.annotation):
+                found.append(_as_attribute(*key))
+        elif isinstance(node, FUNCTIONS):
+            spec = node.args
+            for arg in (*spec.posonlyargs, *spec.args, *spec.kwonlyargs, spec.vararg, spec.kwarg):
+                if arg is not None and arg.annotation and _names_anthropic_client(module, arg.annotation):
+                    found.append((node, arg.arg))
+    return found
+
+
+def _names_anthropic_client(module: Module, annotation: ast.expr) -> bool:
+    for node in ast.walk(annotation):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                quoted = ast.parse(node.value, mode="eval").body
+            except SyntaxError:
+                continue
+            if _names_anthropic_client(module, quoted):
+                return True
+        dotted = module.qualname(node) if isinstance(node, (ast.Name, ast.Attribute)) else None
+        if dotted and dotted.startswith("anthropic.") and _names_a_model(dotted):
+            return True
+    return False
 
 
 def _folders_around(sources: list[SourceFile]) -> tuple[str, ...]:
@@ -2571,6 +2754,16 @@ def _idle_import(module: Module) -> ast.stmt | None:
             if origin.startswith("anthropic") and _names_a_model(origin) and name not in module.uses(None):
                 return node
     return None
+
+
+# For following a client that is only named as a type: what on it leads to AI calls, its methods that generate
+# nothing, and the places where using it hides nothing.
+_CLIENT_PARTS = {"beta", "messages", "completions", "batches"}
+_CLIENT_SETUP = {"count_tokens", "list", "retrieve", "delete", "cancel", "results", "close", "aclose", "is_closed"}
+_KEEPS_CLIENT = (
+    ast.Return, ast.Yield, ast.YieldFrom, ast.Lambda, ast.Expr, ast.If, ast.While, ast.Assert, ast.Compare,
+    ast.UnaryOp, ast.FormattedValue,
+)
 
 
 def _only_a_type(module: Module, node: ast.AST) -> bool:

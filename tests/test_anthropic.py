@@ -99,6 +99,36 @@ def test_what_cannot_be_followed_is_listed(check, code, reason):
     assert any(reason in u.reason for u in check(code).unchecked)
 
 
+HINTED = "from anthropic import Anthropic\nfrom vendor_ai import run\nfrom helper import keep, forward, ask\n"
+HELPER = """
+import vendor_ai
+def keep(client): return client
+def forward(c): return vendor_ai.run(c)
+def ask(client, q):
+    return client.messages.create(model='claude-x', max_tokens=9, messages=[{'role': 'user', 'content': q}])
+"""
+
+
+@pytest.mark.parametrize("code, listed", [
+    ("def go(client: Anthropic, q): return run(client, q)", True),
+    ("def go(client: 'Anthropic | None'): run(target=client)", True),
+    ("def go(client: Anthropic): other = client.with_options(timeout=3); run(other)", True),
+    ("def go(client: Anthropic): run(client.messages)", True),
+    ("def go(client: Anthropic): client.post('/v1/messages', body={})", True),
+    ("def go(client: Anthropic): forward(client)", True),
+    ("class A:\n    def __init__(self, c: Anthropic): self.c = c\n    def go(self): run(self.c)", True),
+    ("class A:\n    client: Anthropic\n    def go(self): run(self.client)", True),
+    ("def go(client: Anthropic, q): return ask(client, q)", False),
+    ("def go(client: Anthropic): return keep(client)", False),
+    ("class A:\n    def __init__(self, c: Anthropic): self.c = c", False),
+    ("def go(client: Anthropic, cache):\n    cache['a'] = client", False),
+    ("def go(client: Anthropic) -> Anthropic:\n    assert client is not None\n    client.close()\n    return client", False),
+])
+def test_a_client_named_as_a_type_is_listed_only_if_it_goes_out_of_sight(check, code, listed):
+    result = check(HINTED + code, helper=HELPER)
+    assert any(u.file == "app.py" for u in result.unchecked) == listed
+
+
 @pytest.mark.parametrize("code", [
     "import anthropic, openai\nfrom twilio.rest import Client\nsms = Client()\nsms.messages.create(**options)\nanthropic.APIError",
     "import openai\ndef f(client, options): return client.messages.create(**options)",

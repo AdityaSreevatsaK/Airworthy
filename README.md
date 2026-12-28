@@ -214,7 +214,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   other clouds, such as `AnthropicBedrock` and `AnthropicVertex`, and calls to its managed agent
   sessions, message threads and older `completions.create`. Calls through any other library are not
   mentioned. The report also lists files that import a supported library but show no call that could
-  be followed.
+  be followed. A file that only names a client as a type counts if it is an Anthropic client and the
+  file passes it somewhere that cannot be followed.
 - `**options` and clients passed in as parameters are listed as "could not be checked", even if the
   code that supplies them is in the same project. A call that takes `**options` may also turn
   streaming on without this being seen.
