@@ -4,8 +4,8 @@ Airworthy reads the code of a Python GenAI app, looks for ten missing production
 grades the app from A to F and proposes fixes. It works offline, uses no AI and never runs the
 code it scans.
 
-It supports the OpenAI SDK, the Groq SDK and LangChain (including LangGraph agents). LangChain models
-are fully checked only if they are OpenAI, Azure OpenAI or Groq ones. See
+It supports the OpenAI SDK, the Groq SDK, the Anthropic SDK and LangChain (including LangGraph agents).
+LangChain models are fully checked only if they are OpenAI, Azure OpenAI, Groq or Anthropic ones. See
 [Supported LangChain models](#supported-langchain-models).
 
 > **Early version.** Commit or back up your project before you run `airworthy fix`. Review each
@@ -67,7 +67,7 @@ cp -r examples/messy_app demo/messy_app
 
 | # | Rule | Severity | Automatic fix |
 |---|---|---|---|
-| 1 | No explicit timeout | High for LangChain or `timeout=None`, medium for OpenAI, low for Groq | Yes |
+| 1 | No explicit timeout | High for LangChain or `timeout=None`, medium for OpenAI and Anthropic, low for Groq | Yes |
 | 2 | Failed AI calls not handled | High, or medium if errors are silently ignored | |
 | 3 | No limit on answer length | Medium | Yes |
 | 4 | AI call not logged | Medium | Yes |
@@ -89,12 +89,16 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
   caller can be seen and none of them catches it. Raising it again without logging it does not
   count. For streamed answers, the place where the stream is read is checked too, because errors can
   occur part-way through.
+- **Rule 3:** the Anthropic SDK does not make a call without `max_tokens`, and `ChatAnthropic`
+  always sets a limit itself, so this rule does not apply to them.
 - **Rule 5:** only complete, random-looking keys in known formats are confirmed. Everything else is
   "possible". Placeholders, such as `api_key="ollama"` for a local server, are not reported.
 - **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
   is reported but not shown.
-- **Rule 8:** a LangGraph graph is reported, as "possible", unless it can be seen that it never leads
-  back to an earlier node. For that, all of these have to hold:
+- **Rule 8:** Anthropic's tool runner needs `max_iterations`, because the library sets no limit. If
+  the code that reads it may stop it, for example with `break`, the finding is "possible".
+- **Rule 8, graphs:** a LangGraph graph is reported, as "possible", unless it can be seen that it
+  never leads back to an earlier node. For that, all of these have to hold:
   - the graph is built in one function or file, which only adds to it and compiles it
   - no edge is added under a condition, and every destination is written out where the edge is added,
     or returned as plain text by a path function in the same file
@@ -109,14 +113,16 @@ Rules 1 and 3 check the timeout and answer length limit of these classes:
 
 - `ChatOpenAI`, `AzureChatOpenAI`, `OpenAI` and `AzureOpenAI`. The last two limit answers themselves
 - `ChatGroq`
+- `ChatAnthropic` from `langchain_anthropic`, for the timeout only, because it always limits answers
+  itself
 - `OpenAIEmbeddings` and `AzureOpenAIEmbeddings`, for the timeout only
-- `init_chat_model` and `create_agent`, if they are given an OpenAI or Groq model name.
+- `init_chat_model` and `create_agent`, if they are given an OpenAI, Groq or Anthropic model name.
 
-Models of other providers, such as `ChatOllama`, `ChatAnthropic`, `ChatGoogleGenerativeAI` and
-`ChatBedrock`, are recognised, but their defaults have not been verified. The report names the class
-under "Could not be checked" instead of guessing. A LangChain chain or agent built on one is still
-checked for error handling, logging and the other rules. A call made on the model itself, or on a
-`prompt | model` chain, is only listed. Rule 7 counts their model names.
+Models of other providers, such as `ChatOllama`, `ChatGoogleGenerativeAI` and `ChatBedrock`, and
+Anthropic's older `AnthropicLLM`, are recognised, but their defaults have not been verified. The
+report names the class under "Could not be checked" instead of guessing. A LangChain chain or agent
+built on one is still checked for error handling, logging and the other rules. A call made on the
+model itself, or on a `prompt | model` chain, is only listed. Rule 7 counts their model names.
 
 ### Could not be checked
 
@@ -166,22 +172,25 @@ Diffs hide likely secrets and personal data. A change inside hidden text is refu
 - **Timeout:** 60 seconds, or 30 for Groq. By default, the libraries retry twice, so the longest
   wait is about three times that. Reasoning models and long answers may need more; use `--timeout`
   to change it.
-- **Answer length:** 2,048 tokens, 8,192 for known reasoning models and 4,096 if the model is not
-  recognised. These are starting points. Too tight a limit cuts answers off, and a reasoning model
-  can spend the whole limit thinking and return an empty answer.
+- **Answer length:** for OpenAI and Groq models only. 2,048 tokens, 8,192 for known reasoning models
+  and 4,096 if the model is not recognised. These are starting points. Too tight a limit cuts
+  answers off, and a reasoning model can spend the whole limit thinking and return an empty answer.
 - **Logging:** copies one file, `airworthy_log.py`, into the app and passes AI calls through it. It
   needs only the standard library, so the app does not depend on Airworthy. It records model, time
-  taken, tokens, error type and status code. It does not record prompts, answers or error messages,
-  which can repeat a prompt or key. Records go to the `airworthy.calls` logger, or to stderr while
-  the app has no logging set up. If the app has already loaded LangChain, its own usage counter
-  gives the tokens used inside chains and agents. The file never imports LangChain itself.
+  taken, tokens, error type and status code. For Anthropic, the input tokens include those written
+  to or read from the prompt cache, as they do for OpenAI. It does not record prompts, answers or
+  error messages, which can repeat a prompt or key. Records go to the `airworthy.calls` logger, or
+  to stderr while the app has no logging set up. If the app has already loaded LangChain, its own
+  usage counter gives the tokens used inside chains and agents. The file never imports LangChain
+  itself.
 
 If a file may be run as a script or imported from a package, the import is added twice, inside `try`
 and `except ImportError`, so that it works both ways.
 
 These are listed for you to change by hand:
 
-- streaming calls and batches, although their client can still be given a timeout
+- streaming calls, batches and Anthropic's tool runner, although their client can still be given a
+  timeout
 - clients that cannot be traced, or that may be either sync or async
 - token limits for Azure or custom servers
 - files whose import layout is unclear
@@ -198,10 +207,12 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   does not show that the app is secure, accurate or compliant.
 - Only Python files (`.py` and `.pyw`) are read. Keys in `.env`, notebooks, YAML or version history
   are not found, and settings made in gateways, proxies or environment variables are not seen.
-- Only the OpenAI SDK, Groq SDK and LangChain are recognised, and only the LangChain models
-  [listed above](#supported-langchain-models) are fully checked. Calls through `anthropic`,
-  `litellm`, `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon
-  Bedrock (`boto3`) are listed under "Could not be checked". Calls through any other library are not
+- Only the OpenAI SDK, Groq SDK, Anthropic SDK and LangChain are recognised, and only the LangChain
+  models [listed above](#supported-langchain-models) are fully checked. Calls through `litellm`,
+  `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock
+  (`boto3`) are listed under "Could not be checked". So are the timeouts of Anthropic's clients for
+  other clouds, such as `AnthropicBedrock` and `AnthropicVertex`, and calls to its managed agent
+  sessions, message threads and older `completions.create`. Calls through any other library are not
   mentioned. The report also lists files that import a supported library but show no call that could
   be followed.
 - `**options` and clients passed in as parameters are listed as "could not be checked", even if the
