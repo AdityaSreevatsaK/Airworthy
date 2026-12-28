@@ -46,6 +46,16 @@ def test_every_python_file_in_a_folder_is_scanned(project):
     assert {f.file for f in result.findings if f.rule_id != 10} == {"one.pyw", "two.PY", "three.py"}
 
 
+@pytest.mark.parametrize("user", ["main.py", "main.pyw"])
+def test_a_client_from_a_pyw_file_is_followed_into_another_file(project, user):
+    result = scan(project(**{
+        "shop/clients.pyw": "from openai import OpenAI\nclient = OpenAI()\n",
+        user: "from shop.clients import client\ndef ask(): return client.responses.create(model='m', input='x')\n",
+    }))
+    assert result.ai_calls == 1 and result.unchecked == []
+    assert {(1, "shop/clients.pyw"), (2, user)} <= {(f.rule_id, f.file) for f in result.findings}
+
+
 @pytest.mark.parametrize("name, code", [("app.pyw", 0), ("app.PY", 0), ("app.txt", 2)])
 def test_a_file_named_directly(project, tmp_path, name, code):
     path = project(**{name: BOT}) / name

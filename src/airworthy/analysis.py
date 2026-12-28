@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cached_property
 
-from .source import SourceFile
+from .source import SourceFile, module_name
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.Lambda, ast.ClassDef, ast.Module)
@@ -589,7 +589,7 @@ def literal_text(node: ast.AST | None) -> str | None:
 
 
 def build_module(source: SourceFile) -> Module:
-    dotted = source.rel[:-3].replace("/", ".")
+    dotted = module_name(source.rel)
     is_package = dotted == "__init__" or dotted.endswith(".__init__")
     if is_package:
         dotted = dotted[: -len("__init__")].rstrip(".")
