@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from itertools import groupby
 from os.path import commonprefix
 
-from .analysis import FUNCTIONS, Binding, Module, Project, attr_name, keyword, literal_text
+from .analysis import (
+    ANTHROPIC_APIS, FUNCTIONS, Binding, Module, Project, attr_name, keyword, literal_text,
+)
 from .call_rules import is_log_call
 from .findings import Finding
 from .privacy import (
@@ -470,6 +472,7 @@ def _is_random(value: str) -> bool:
 _MIN_PROMPT = 30
 _PROMPT_NAME = re.compile(r"(^|_)(prompt|instructions|system_message)s?($|_)", re.IGNORECASE)
 _PROMPT_ARGS = {"system_prompt", "instructions", "prompt", "template"}
+_ANTHROPIC_METHODS = set(ANTHROPIC_APIS[("messages",)])
 _MESSAGE_CLASSES = {"SystemMessage", "HumanMessage", "SystemMessagePromptTemplate", "PromptTemplate", "ChatPromptTemplate"}
 _ROLES = {"system", "user", "developer", "human"}
 _PROMPT_FOLDERS = {"prompt", "prompts", "prompt_templates"}
@@ -501,7 +504,8 @@ def _prompts(module: Module) -> list[ast.AST]:
                 consider(node.elts[1])
         elif isinstance(node, ast.Call):
             for key in node.keywords:
-                if key.arg in _PROMPT_ARGS:
+                # Anthropic's calls take the system prompt as an argument of its own.
+                if key.arg in _PROMPT_ARGS or key.arg == "system" and attr_name(node) in _ANTHROPIC_METHODS:
                     consider(key.value)
             names = {attr_name(node)}
             if isinstance(node.func, ast.Attribute):
@@ -512,7 +516,7 @@ def _prompts(module: Module) -> list[ast.AST]:
 
 
 def _imports_ai(module: Module) -> bool:
-    return any(v.split(".")[0].startswith(("openai", "groq", "langchain", "langgraph"))
+    return any(v.split(".")[0].startswith(("openai", "groq", "anthropic", "langchain", "langgraph"))
                for v in module.imports.values())
 
 

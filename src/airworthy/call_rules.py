@@ -27,6 +27,7 @@ from .loops import Ends, Loop, is_endless, loop_ends, loop_test
 from .values import MISSING, Option, Values
 
 TIMEOUT = ("timeout", "request_timeout")
+CHAT_ANTHROPIC_TIMEOUT = (*TIMEOUT, "default_request_timeout")
 CHAT_TOKENS = ("max_tokens", "max_completion_tokens")
 
 TIMEOUT_SECONDS = {"groq": 30.0}
@@ -70,6 +71,7 @@ def check_calls(project: Project, options: FixOptions) -> tuple[list[Finding], l
 # Why a setting could not be checked.
 _VIA_KWARGS = "options are passed in as ** arguments, which are not followed"
 _VIA_HTTP_CLIENT = "a custom http_client may set its own limit"
+_VIA_CLIENT = "an SDK client is passed to this model, and that client's own timeout applies instead"
 _VIA_EXTRAS = "options are passed in a dictionary that could not be followed"
 _CREATED_ELSEWHERE = "the client could not be traced to where it is created"
 _AGENT_MODEL = "the agent's model could not be traced to where it is created"
@@ -85,7 +87,7 @@ _SERVICE_DEFAULT = "the older completions API applies a default that the library
 
 
 def _names_other_provider(values: Values, module: Module, model: ast.expr) -> bool:
-    """Whether a variable holds the name of a model that is not known to be from OpenAI or Groq."""
+    """Whether a variable holds the name of a model that is not known to be from OpenAI, Groq or Anthropic."""
     names = values.written(module, model)
     return bool(names) and all(
         found is not None and isinstance(found[1], ast.Constant) and isinstance(found[1].value, str)
@@ -162,8 +164,9 @@ def _timeout_text(target: Target, none: Option | None, retries: int | None) -> t
             "No explicit timeout. The Groq library's default applies: "
             + _longest_wait("60 seconds", 1, retries)
         )
+    name = "Anthropic" if target.library == "anthropic" else "OpenAI"
     return "medium", (
-        "No explicit timeout. The OpenAI library's default applies: " + _longest_wait("10 minutes", 10, retries)
+        f"No explicit timeout. The {name} library's default applies: " + _longest_wait("10 minutes", 10, retries)
     )
 
 
@@ -177,7 +180,7 @@ def _longest_wait(attempt: str, minutes: int, retries: int | None) -> str:
     return f"{attempt} per attempt with {retries} retr{'y' if retries == 1 else 'ies'}, {about}"
 
 
-DEFAULT_RETRIES = 2  # both SDKs, see docs/library-defaults.md
+DEFAULT_RETRIES = 2  # all three SDKs, see docs/library-defaults.md
 
 
 def _retries(values: Values, target: Target, calls: tuple[AICall, ...]) -> int | None:
@@ -217,12 +220,26 @@ def _why_unsure(target: Target) -> str:
     return _ANOTHER if Also.ANOTHER in target.also else ""
 
 
+def _is_chat_anthropic(target: Target) -> bool:
+    return target.api == "langchain" and target.library == "anthropic"
+
+
+def _timeout_names(target: Target) -> tuple[str, ...]:
+    return CHAT_ANTHROPIC_TIMEOUT if _is_chat_anthropic(target) else TIMEOUT
+
+
 def _constructor_timeout(values: Values, target: Target) -> tuple[Option, str]:
     """The timeout given to a client, and why it is unknown if it is."""
     assert target.origin is not None and target.module is not None
-    option = values.option(target.module, target.origin, TIMEOUT, timeout=True)
-    # A custom http_client can carry its own timeout, but only the SDKs honour it.
-    custom = keyword(target.origin, "http_client") if target.api == "sdk" else None
+    option = values.option(target.module, target.origin, _timeout_names(target), timeout=True)
+    if _is_chat_anthropic(target):
+        if any(setting(target.origin, (name,)) is State.SET for name in ("client", "async_client")):
+            return Option(State.UNKNOWN), _VIA_CLIENT
+        if option.state is State.MISSING and setting(target.origin, ("http_async_client",)) is State.SET:
+            return Option(State.UNKNOWN), _VIA_HTTP_CLIENT
+    # A custom http_client can carry its own timeout, but only the SDKs and ChatAnthropic honour it.
+    honoured = target.api == "sdk" or _is_chat_anthropic(target)
+    custom = keyword(target.origin, "http_client") if honoured else None
     if option.state in (State.SET, State.NONE) or custom is None:
         return option, _VIA_KWARGS
     for value in [custom, *target.module.lookup(custom)]:
@@ -261,7 +278,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             why_manual = why_manual or _SET_ELSEWHERE
         edit = None
         if not why_manual:
-            edit = Edit("timeout", *span(module, node), "timeout", seconds, TIMEOUT)
+            edit = Edit("timeout", *span(module, node), "timeout", seconds, _timeout_names(target))
         findings.append(Finding(
             1, severity, module.rel, node.lineno, message,
             f"Set an explicit limit, for example timeout={seconds}.",
@@ -356,8 +373,8 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
 
 _TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
 _CATCH_ALL = {"Exception", "BaseException"}
-_BROAD_SDK = {"APIError", "OpenAIError", "GroqError"}
-_SDK_ROOTS = {"openai", "groq", "httpx", "httpx2", "langchain_core", "tenacity"}
+_BROAD_SDK = {"APIError", "OpenAIError", "GroqError", "AnthropicError"}
+_SDK_ROOTS = {"openai", "groq", "anthropic", "httpx", "httpx2", "langchain_core", "tenacity"}
 
 
 class Handling:
@@ -822,8 +839,8 @@ def _raised_again_here(module: Module, node: ast.AST) -> bool:
 def check_failures(project: Project, values: Values) -> list[Finding]:
     findings = []
     fix = (
-        "Catch the library's base error (openai.APIError, groq.APIError), or the errors your "
-        "LangChain model raises, and return a safe fallback."
+        "Catch the library's base error (openai.APIError, groq.APIError, anthropic.APIError), or the errors "
+        "your LangChain model raises, and return a safe fallback."
     )
     messages = {
         Handling.PARTLY: "Only some failures of this AI call are caught; others would reach the user.",
@@ -954,6 +971,8 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
     for call in project.calls:
         if call.target.api == "langchain" and call.target.kind == "chat":
             created = call.target.origin
+            if _is_chat_anthropic(call.target) and (created is None or Also.PASSED_IN not in call.target.also):
+                continue  # it always sets a limit itself, which depends on the model
             if created is None or Also.PASSED_IN in call.target.also:
                 state = _effective(
                     values, call.module, [layer for layer in call.settings if layer is not created], CHAT_TOKENS
@@ -991,12 +1010,12 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         add(call.module, call.node, name, names, option, not is_sdk_call, manual)
 
     for agent in project.agents:
-        if agent.api == "agent" and agent.library != "unknown":
+        if agent.api == "agent" and agent.library not in ("unknown", "anthropic"):
             assert agent.origin is not None and agent.module is not None
             add(agent.module, agent.origin, "max_tokens", CHAT_TOKENS, MISSING, False, _NAMED_MODEL)
 
     for target in project.constructors:
-        if target.api != "langchain" or target.kind == "embeddings":
+        if target.api != "langchain" or target.kind == "embeddings" or _is_chat_anthropic(target):
             continue
         assert target.origin is not None and target.module is not None
         extra = keyword(target.origin, "model_kwargs")
@@ -1139,7 +1158,9 @@ def _logging_blocker(call: AICall) -> str:
         return "streamed answers arrive after the call returns, so wrapping would record wrong figures"
     if call.wrapper == "thread":
         return "the call is run through asyncio.to_thread"
-    if "batch" in call.method:
+    if call.kind == "tool runner":
+        return "the tool runner sends its requests later, while it is read, so wrapping this call would record nothing"
+    if "batch" in call.method or call.kind == "message batch":
         return "a batch is several calls in one, so a single record would mislead"
     if call.target.api == "graph":
         return "it is not certain that this graph calls an AI model"
@@ -1457,11 +1478,43 @@ def check_step_limits(project: Project, values: Values) -> list[Finding]:
             8, "medium" if agent.api == "graph" else "high", module.rel, node.lineno, text, fix,
             agent.api == "graph" or not runs or Steps.UNKNOWN in kinds or stops is Stops.MAYBE,
         ))
-    return findings + _check_hand_written_loops(project, values)
+    return findings + _check_tool_runners(project, values) + _check_hand_written_loops(project, values)
+
+
+def _check_tool_runners(project: Project, values: Values) -> list[Finding]:
+    """Anthropic's tool runner asks the model again for as long as it wants tools, unless max_iterations is set."""
+    findings = []
+    for call in project.calls:
+        if call.kind != "tool runner":
+            continue
+        option = values.option(call.module, call.node, ("max_iterations",))
+        if option.state is State.SET:
+            continue
+        places = follow(values, call.module, call.node, When.READ, _reading_ends, "tool runner")
+        findings.append(Finding(
+            8, "high", call.module.rel, call.node.lineno,
+            "No step limit is set for this tool runner. The Anthropic library sets none, so it goes on for as long as "
+            "the model asks for tools (anthropic 2.25.0).",
+            "Set max_iterations to a small number, such as 10.",
+            places != {Ends.NO} or option.state is State.UNKNOWN or not option.certain,
+        ))
+    return findings
+
+
+def _reading_ends(step: Step) -> set[Ends]:
+    """Whether the code that reads a tool runner may stop it, as a `for` loop with a `break` does."""
+    found = {Ends.MAYBE} if step.unknown else set()
+    for place in step.places:
+        exits = isinstance(place.node, (ast.For, ast.AsyncFor)) and any(
+            isinstance(n, (ast.Break, ast.Return, ast.Raise)) for n in ast.walk(place.node)
+        )
+        one_turn = isinstance(place.node, ast.Call) and attr_name(place.node) in ("next", "anext")
+        found.add(Ends.MAYBE if exits or one_turn or place.how is not How.RAISED else Ends.NO)
+    return found
 
 
 # Kinds of call that answer nothing an agent could act on, such as making an image or an embedding.
-_NOT_AGENTS = {"image", "audio", "embeddings", "moderation", "video"}
+_NOT_AGENTS = {"image", "audio", "embeddings", "moderation", "video", "message batch"}
 
 
 def _check_hand_written_loops(project: Project, values: Values) -> list[Finding]:
@@ -1491,6 +1544,7 @@ def _check_hand_written_loops(project: Project, values: Values) -> list[Finding]
         tools = any(
             (isinstance(n, ast.Attribute) and n.attr in ("tool_calls", "function_call"))
             or (isinstance(n, ast.keyword) and n.arg == "tools")
+            or (isinstance(n, ast.Constant) and n.value in ("tool_use", "tool_result"))  # in Anthropic's messages
             for n in inside
         )
         ends = loop_ends(project, module, loop, tools, asks)

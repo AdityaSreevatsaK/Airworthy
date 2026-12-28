@@ -1,7 +1,7 @@
 """Finds AI calls made through libraries that are not supported, so that the report can name them.
 
 A call counts only if it can be traced to an import of the library in the same file. What a name stands for
-is written as a path, such as `anthropic.Anthropic().messages.create`, and compared with the calls that run
+is written as a path, such as `mistralai.Mistral().chat.complete`, and compared with the calls that run
 a model.
 """
 
@@ -20,11 +20,6 @@ _BEDROCK = "bedrock-runtime"
 _LIBRARIES = {
     package: (name, re.compile(calls))
     for package, name, calls in (
-        (
-            "anthropic", "anthropic",
-            r"(\w+\.)*(Async)?(Anthropic\w*|Client)\(\)\."
-            r"(messages(\.batches)?\.(create|stream|parse|tool_runner)|completions\.create)",
-        ),
         (
             "litellm", "litellm",
             r"(\w+\.)*(Router\(\)\.)?(a?(completion|text_completion|responses|embedding|image_generation|"
@@ -62,7 +57,7 @@ _LIBRARIES = {
 }
 # Steps that change the settings of a client or the form of the answer, but not which call is made.
 _SAME_CALL = re.compile(r"\.(with_options\(\)|copy\(\)|with_raw_response|with_streaming_response|beta)(?=\.)")
-# Imports that only serve to catch errors, such as `anthropic.APIError` and `litellm.exceptions.Timeout`.
+# Imports that only serve to catch errors, such as `ollama.ResponseError` and `litellm.exceptions.Timeout`.
 _ERROR_TYPES = re.compile(r"(Error|Exception|Timeout)$|\.(exceptions|errors)(\.|$)")
 _MAX_DEPTH = 40  # names followed one after another; generated code can have far more
 _NOTHING: frozenset[str] = frozenset()

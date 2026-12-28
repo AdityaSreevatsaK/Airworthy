@@ -12,7 +12,7 @@ OPENAI = (
     "        logging.info('done %s', r.usage)\n        return r\n"
     "    except OpenAIError:\n        logging.exception('failed')\n        return None\n"
 )
-CLAUDE = "import anthropic\nclaude = anthropic.Anthropic()\ndef ask2(q): return claude.messages.create(model='m')\n"
+MISTRAL = "import mistralai\nmistral = mistralai.Mistral()\ndef ask2(q): return mistral.chat.complete(model='m')\n"
 
 
 @pytest.fixture
@@ -31,25 +31,25 @@ def places(result):
 
 def test_a_call_through_another_library_limits_a_good_app_to_b(check):
     assert check(app=OPENAI).unchecked == []
-    result = check(app=OPENAI, other=CLAUDE)
-    assert places(result) == {("other.py", 3, "anthropic")}
+    result = check(app=OPENAI, other=MISTRAL)
+    assert places(result) == {("other.py", 3, "mistralai")}
     assert result.ai_calls == 1 and result.grade.letter == "B"
 
 
-@pytest.mark.parametrize("code, line", [(CLAUDE, 3), ("import anthropic\nfrom shop import ask\nask(anthropic)\n", 1)])
+@pytest.mark.parametrize("code, line", [(MISTRAL, 3), ("import mistralai\nfrom shop import ask\nask(mistralai)\n", 1)])
 def test_an_app_with_only_another_library_is_not_graded_but_the_library_is_named(check, code, line):
     result = check(app=code)
-    assert places(result) == {("app.py", line, "anthropic")}
+    assert places(result) == {("app.py", line, "mistralai")}
     assert result.grade.letter == "Not graded" and "no call could be checked" in result.grade.verdict
-    assert "anthropic is not a supported library" in " ".join(render_text(result).split())
-    assert "anthropic is not a supported library" in render_html(result)
+    assert "mistralai is not a supported library" in " ".join(render_text(result).split())
+    assert "mistralai is not a supported library" in render_html(result)
 
 
 @pytest.mark.parametrize("library, code", [
-    ("anthropic", "from anthropic import AsyncAnthropic as A\nclass B:\n    def __init__(self): self.c = A()\n"
-                  "    async def f(self): return await self.c.with_options(timeout=5).beta.messages.create()"),
-    ("anthropic", "from anthropic import Anthropic\n_c = None\ndef get():\n    global _c\n    _c = _c or Anthropic()\n"
-                  "    return _c\ndef f():\n    with get().messages.stream() as s: return s"),
+    ("cohere", "from cohere import AsyncClient as A\nclass B:\n    def __init__(self): self.c = A()\n"
+               "    async def f(self): return await self.c.chat(model='m')"),
+    ("mistralai", "from mistralai import Mistral\n_c = None\ndef get():\n    global _c\n    _c = _c or Mistral()\n"
+                  "    return _c\ndef f():\n    with get().chat.stream() as s: return s"),
     ("litellm", "from litellm import acompletion as go\nasync def f(): return await go(model='m')"),
     ("google-genai", "from google import genai\ndef f():\n    with genai.Client() as c:\n"
                      "        return c.models.generate_content(model='m')"),
@@ -82,9 +82,9 @@ def test_names_that_hide_an_import_are_not_mistaken_for_it(check):
 
 
 def test_a_file_that_imports_only_error_types_is_not_listed(check):
-    errors = "from anthropic import APIError\nfrom litellm.exceptions import RateLimitError\n"
+    errors = "from cohere import NotFoundError\nfrom litellm.exceptions import RateLimitError\n"
     assert check(app=errors).unchecked == []
-    assert places(check(app=errors + "from anthropic import Anthropic\n")) == {("app.py", 3, "anthropic")}
+    assert places(check(app=errors + "from cohere import Client\n")) == {("app.py", 3, "cohere")}
 
 
 def test_the_projects_own_pyw_module_is_not_taken_for_the_library(check, tmp_path):

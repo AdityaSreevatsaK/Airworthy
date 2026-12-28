@@ -31,6 +31,10 @@ SDK_CLIENTS = {
     ("groq", "Client"): ("groq", False),
     ("groq", "AsyncGroq"): ("groq", True),
     ("groq", "AsyncClient"): ("groq", True),
+    ("anthropic", "Anthropic"): ("anthropic", False),
+    ("anthropic", "Client"): ("anthropic", False),
+    ("anthropic", "AsyncAnthropic"): ("anthropic", True),
+    ("anthropic", "AsyncClient"): ("anthropic", True),
 }
 # (package, class) -> (library, kind). Text models have an answer length limit by default, and
 # embeddings have no answer, so only chat models need a limit to be set.
@@ -42,11 +46,13 @@ LANGCHAIN_MODELS = {
         ("OpenAI", "openai", "text"), ("AzureOpenAI", "azure", "text"),
         ("OpenAIEmbeddings", "openai", "embeddings"), ("AzureOpenAIEmbeddings", "azure", "embeddings"),
     )
-} | {("langchain_groq", "ChatGroq"): ("groq", "chat")}
+} | {
+    ("langchain_groq", "ChatGroq"): ("groq", "chat"), ("langchain_anthropic", "ChatAnthropic"): ("anthropic", "chat"),
+}
 # Model classes of other providers, by package. Their defaults and option names have not been checked, so the
 # report only names them. In the packages below them, every class in these modules is a model.
 _OTHER_MODELS = {
-    "langchain_anthropic": {"ChatAnthropic", "AnthropicLLM"},
+    "langchain_anthropic": {"AnthropicLLM"},
     "langchain_aws": {"ChatBedrock", "ChatBedrockConverse", "BedrockLLM"},
     "langchain_cohere": {"ChatCohere", "Cohere"},
     "langchain_deepseek": {"ChatDeepSeek"},
@@ -65,6 +71,11 @@ LANGCHAIN_MODEL_TYPES = {"BaseChatModel", "BaseLanguageModel", "BaseLLM", "Langu
 AGENT_FACTORIES = {"create_agent", "create_react_agent"}
 
 # Where the SDKs offer AI calls: path on the client -> method -> kind. See docs/library-defaults.md.
+ANTHROPIC_APIS: dict[tuple[str, ...], dict[str, str]] = {
+    ("messages",): {**dict.fromkeys(("create", "parse", "stream"), "messages"), "tool_runner": "tool runner"},
+    ("messages", "batches"): {"create": "message batch"},
+}
+ANTHROPIC_KINDS = {kind for methods in ANTHROPIC_APIS.values() for kind in methods.values()}
 _AUDIO = {"create": "audio"}
 SDK_APIS: dict[tuple[str, ...], dict[str, str]] = {
     ("chat", "completions"): dict.fromkeys(("create", "parse", "stream"), "chat"),
@@ -84,16 +95,23 @@ SDK_APIS: dict[tuple[str, ...], dict[str, str]] = {
     ("embeddings",): {"create": "embeddings"},
     ("moderations",): {"create": "moderation"},
     ("videos",): {"create": "video", "create_and_poll": "video"},
+    ("threads", "messages"): {},  # adding a message to an OpenAI thread runs no model
+    **ANTHROPIC_APIS,
 }
 SDK_METHODS = {method for methods in SDK_APIS.values() for method in methods}
 # The kinds that have an answer length limit, and its names, the preferred one last. Other calls would
-# reject these arguments.
+# reject these arguments, or in Anthropic's case cannot be made without one.
 SDK_TOKEN_OPTIONS = {
     "chat": ("max_tokens", "max_completion_tokens"), "responses": ("max_output_tokens",),
     "completions": ("max_tokens",), "run": ("max_completion_tokens",),
 }
 # Resources whose calls name a model but do not run it.
 _SDK_SETUP = {"assistants", "fine_tuning", "models", "evals", "voices", "input_tokens", "client_secrets", "agents"}
+# Calls that start work for a model without naming it: the last part of the path, and the method.
+_STARTS_WORK = {
+    ("batches", "create"), ("sessions", "create"), ("events", "send"), ("deployments", "create"),
+    ("deployments", "run"), ("dreams", "create"), ("messages", "thread"),
+}
 _OLD_OPENAI = {"ChatCompletion", "Completion", "Image", "Embedding", "Audio", "Edit", "Moderation"}
 
 RUN_METHODS = {
@@ -125,7 +143,9 @@ LOG_WRAPPERS = {"logged_call", "logged_acall"}
 MAX_LAYERS = 100
 _UNSEEN_LAYER = ast.parse("unseen.with_config(**options)", mode="eval").body
 assert isinstance(_UNSEEN_LAYER, ast.Call)
-SUPPORTED_PACKAGES = {"openai", "groq", "langchain", "langchain_openai", "langchain_groq", "langgraph"}
+SUPPORTED_PACKAGES = {
+    "openai", "groq", "anthropic", "langchain", "langchain_openai", "langchain_groq", "langchain_anthropic", "langgraph",
+}
 # Options that send a client's calls to a server other than the provider's own.
 SERVER_OPTIONS = ("base_url", "azure_endpoint", "openai_api_base", "groq_api_base")
 
@@ -152,7 +172,7 @@ class Target:
     """What an expression resolves to: a client, chat model, chain or agent."""
 
     api: str  # sdk | langchain | agent | executor | graph
-    library: str = "unknown"  # openai | azure | groq | unknown
+    library: str = "unknown"  # openai | azure | groq | anthropic | unknown
     is_async: bool | None = None  # None when it is not known, or may be either
     origin: ast.Call | None = None
     module: "Module | None" = None
@@ -234,7 +254,7 @@ class Unfollowed:
     """A use of AI that cannot be followed, and the rules that could not be applied to it."""
 
     module: "Module"
-    node: ast.expr
+    node: ast.expr | ast.stmt
     rules: tuple[int, ...]
     reason: str
 
@@ -246,8 +266,8 @@ _OTHER_MODEL = "this chain also seems to use a model that could not be traced to
 _HANDED_ON = "this AI call is handed to other code to run, which is not followed"
 _OTHER_API = "this part of the AI library is not covered"
 _OLD_API = "this is the OpenAI library's interface from before version 1, which is not covered"
-_MAYBE_SDK = "this looks like an OpenAI or Groq call, but the client could not be traced"
-_OTHER_PROVIDER = "this agent's model could not be matched to OpenAI or Groq, so its settings were not checked"
+_MAYBE_SDK = "this looks like an OpenAI, Groq or Anthropic call, but the client could not be traced"
+_OTHER_PROVIDER = "this agent's model could not be matched to OpenAI, Groq or Anthropic, so its settings were not checked"
 _UNUSUAL = "this file uses a supported AI library, but no AI call in it could be followed"
 
 
@@ -997,7 +1017,10 @@ class Project:
         self._given_later: dict[str | None, list[tuple[Module, ast.AST | None, set[ast.ClassDef] | None]]] = (
             defaultdict(list)
         )
-        self._answers: dict[tuple, _Found] = {}
+        # The clients that count while a question is answered. For a call in OpenAI's style, an Anthropic client is
+        # an object like any other, and the reverse, because an app may keep either one under the same name.
+        self._sdk = "openai"
+        self._answers_for: dict[str, dict[tuple, _Found]] = defaultdict(dict)
         self._base_classes: dict[ast.ClassDef, list[tuple[Module, ast.AST] | None]] = {}
         self._provided: dict[tuple[ast.ClassDef, str], list[_Provider]] = {}
         self._graphs: dict[Binding | ast.AST, Module | None] = {}  # where each StateGraph is made
@@ -1013,7 +1036,7 @@ class Project:
         self.unfollowed: list[Unfollowed] = []
         self.other_models: list[tuple[Module, ast.Call]] = []  # where models of unsupported providers are made
         self.uses_langchain = any(_imports_langchain(m) for m in self.app_modules)
-        self.uses_sdk = any(_imports_sdk(m) for m in self.app_modules)
+        self.uses_sdk = {sdk: any(_imports_sdk(m, sdk) for m in self.app_modules) for sdk in _SDK_PACKAGES}
         self._aliased: set[ast.AST] = set()  # methods given a name that a followed call uses
         for module in self.app_modules:
             for node in module.nodes:
@@ -1282,19 +1305,25 @@ class Project:
             matches = siblings or [m for m in matches if m.dotted == dotted]
         return matches[0] if len(matches) == 1 else None
 
-    def resolve(self, module: Module, expr: ast.AST) -> Target | None:
+    def resolve(self, module: Module, expr: ast.AST, sdk: str = "openai") -> Target | None:
         """The client, model, chain or agent that an expression refers to, if one can be found.
 
-        `is_async` is None when the possible values differ, or when one of them is out of sight.
+        `sdk` says whose clients to look for. `is_async` is None when the possible values differ, or when one of
+        them is out of sight.
         """
-        return self._answer((self._expression, module, expr, True)).target
+        return self._answer((self._expression, module, expr, True), sdk).target
 
-    def unsupported_models(self, module: Module, expr: ast.AST) -> frozenset[str]:
+    def resolve_any(self, module: Module, expr: ast.AST) -> list[Target]:
+        """The same, for the clients of every library."""
+        found = [self.resolve(module, expr, sdk) for sdk in _SDK_PACKAGES]
+        return [target for target in found if target is not None]
+
+    def unsupported_models(self, module: Module, expr: ast.AST, sdk: str = "openai") -> frozenset[str]:
         """The model classes of unsupported providers behind an expression, or none if there may be another model."""
-        found = self._answer((self._expression, module, expr, True)).unsupported
+        found = self._answer((self._expression, module, expr, True), sdk).unsupported
         return frozenset() if None in found else found
 
-    def _answer(self, question: tuple) -> _Found:
+    def _answer(self, question: tuple, sdk: str = "openai") -> _Found:
         """Answer a question, and everything it depends on, once.
 
         A question is one of the methods below with its arguments. It gets the answers it needs by
@@ -1306,6 +1335,7 @@ class Project:
         and are answered together. That makes each answer the same whichever was asked first.
         This is Tarjan's algorithm for strongly connected components.
         """
+        self._sdk, self._answers = sdk, self._answers_for[sdk]
         if question in self._answers:
             return self._answers[question]
         asks: dict[tuple, list[tuple]] = {}
@@ -1707,7 +1737,7 @@ class Project:
         others = False
         for node in ast.walk(value):
             if isinstance(node, (ast.Name, ast.Attribute)):
-                known = self._known_class(module, node) or self._some_model(module, node)
+                known = self._known_class(module, node, self._sdk) or self._some_model(module, node)
                 if known:
                     result = result.otherwise(_Found.of(known))
                 else:
@@ -1719,13 +1749,16 @@ class Project:
             return _UNKNOWN if isinstance(module.parents.get(value), ast.arg) else replace(_NOTHING, hidden=POSSIBLE)
         return replace(result.settled().unsure(), declared=not others)
 
-    def _known_class(self, module: Module, func: ast.AST) -> Target | None:
+    def _known_class(self, module: Module, func: ast.AST, sdk: str | None = None) -> Target | None:
+        """The client or model that a class makes. With `sdk`, only the clients of that library count."""
         dotted = module.qualname(func)
         if not dotted or "." not in dotted:
             return None
         key = (dotted.split(".")[0], dotted.rpartition(".")[2])
         if key in SDK_CLIENTS:
             library, is_async = SDK_CLIENTS[key]
+            if sdk is not None and (library == "anthropic") != (sdk == "anthropic"):
+                return None
             is_async = None if _may_be_another_class(module, func) else is_async
             return Target("sdk", library, is_async, module=module, also=self._also(module, func))
         if key in LANGCHAIN_MODELS:
@@ -1795,8 +1828,8 @@ class Project:
             return frozenset()
         return frozenset(names)
 
-    def _constructed(self, module: Module, call: ast.Call) -> Target | None:
-        known = self._known_class(module, call.func)
+    def _constructed(self, module: Module, call: ast.Call, sdk: str | None = None) -> Target | None:
+        known = self._known_class(module, call.func, sdk)
         if known:
             return replace(known, origin=call, also=known.also | _server_of(module, call, known.library))
         dotted = module.qualname(call.func) or ""
@@ -1855,7 +1888,7 @@ class Project:
         return None
 
     def _call_result(self, ask: _Ask, module: Module, call: ast.Call) -> _Found:
-        built = self._constructed(module, call)
+        built = self._constructed(module, call, self._sdk)
         if built:
             return _Found.of(built)
         other = self._other_models(module, call.func)
@@ -2132,30 +2165,36 @@ class Project:
         if home.qualname(receiver) == "openai" and home.binding(receiver) is None:
             target = Target("sdk", "openai", False, module=home)
             return kind, target if sure else _doubted(target)
-        target = self.resolve(home, receiver)
+        sdk = _sdk_of(kind)
+        target = self.resolve(home, receiver, sdk)
         if target and target.api == "sdk":
             target = replace(target, certain=target.certain and home is module)
             return kind, target if sure else _doubted(target)
         # `x.chat.completions.create(...)` is distinctive even when x is unknown;
         # `x.responses.create(...)` is not, so it needs supporting evidence.
         named = {k.arg for k in node.keywords} if node is not None else set()
-        likely = _describes_ai_call(named) or _imports_sdk(module) and _may_ask_a_model(module, node, func.attr, kind)
-        distinctive = kind in ("chat", "run", "tool outputs")
-        if distinctive or likely and not self._from_another_library(home, receiver):
-            return kind, Target("sdk", layers=_visible_layers(home, receiver), certain=False)
+        likely = _describes_ai_call(named) or (
+            _imports_sdk(module, sdk) and _may_ask_a_model(module, node, func.attr, kind)
+        )
+        distinctive = kind in ("chat", "run", "tool outputs", "tool runner", "message batch")
+        if distinctive or likely and not self._from_another_library(home, receiver, sdk):
+            return kind, Target(
+                "sdk", layers=_visible_layers(home, receiver), certain=False,
+                unsupported=self.unsupported_models(home, receiver, sdk),
+            )
         return None
 
     def _may_be_sdk(self, module: Module, node: ast.Call, func: ast.Attribute) -> bool:
         """Whether a call such as `x.responses.create(**options)` may be to an SDK that this file does not import."""
-        found = self._sdk_api(module, func) if self.uses_sdk else None
-        if found is None:
+        found = self._sdk_api(module, func)
+        if found is None or not self.uses_sdk[_sdk_of(found[0])]:
             return False
         kind, home, receiver, _ = found
         # Arguments alone say little here, because a database row can have a prompt or an input too.
         likely = _describes_ai_call(_visible_arguments(module, node)) or (
             _names_a_client(home, receiver) and _may_ask_a_model(module, node, func.attr, kind)
         )
-        return likely and not self._from_another_library(home, receiver)
+        return likely and not self._from_another_library(home, receiver, _sdk_of(kind))
 
     def _only_value(self, module: Module, expr: ast.AST) -> tuple[Module, ast.Attribute, bool] | None:
         """What a name stands for, if it is given an attribute such as `client.chat.completions` in one place.
@@ -2210,8 +2249,10 @@ class Project:
             expr = expr.value
         for length in (2, 1):
             names = tuple(name for name, _, _ in reversed(path[:length]))
-            kind = SDK_APIS.get(names, {}).get(func.attr)
-            if len(path) >= length and kind is not None:
+            if len(path) >= length and names in SDK_APIS:
+                kind = SDK_APIS[names].get(func.attr)
+                if kind is None:
+                    return None
                 _, home, receiver = path[length - 1]
                 if kind == "completions" and _last_name(receiver).lower().strip("_") == "chat":
                     kind = "chat"
@@ -2222,11 +2263,12 @@ class Project:
                 return kind, home, receiver, sure
         return None
 
-    def _from_another_library(self, module: Module, receiver: ast.expr) -> bool:
-        """Whether every value seen is made by a class that has nothing to do with the supported SDKs."""
+    def _from_another_library(self, module: Module, receiver: ast.expr, sdk: str) -> bool:
+        """Whether every value seen is made by a class that has nothing to do with an SDK."""
+        own = "|".join(_SDK_PACKAGES[sdk])
         makers = [module.qualname(v.func) if isinstance(v, ast.Call) else None for v in module.lookup(receiver)]
         return bool(makers) and all(
-            m is not None and m.rpartition(".")[2][:1].isupper() and not re.search("openai|groq", m, re.IGNORECASE)
+            m is not None and m.rpartition(".")[2][:1].isupper() and not re.search(own, m, re.IGNORECASE)
             for m in makers
         )
 
@@ -2252,7 +2294,8 @@ class Project:
         parts = (module.qualname(func) or "").split(".")
         if parts[0] == "openai" and len(parts) > 2 and parts[1] in _OLD_OPENAI:
             return _OLD_API
-        if func.attr in RUN_METHODS or func.attr in ("run", "arun"):
+        starts_work = (_last_name(func.value), func.attr) in _STARTS_WORK
+        if (func.attr in RUN_METHODS or func.attr in ("run", "arun")) and not starts_work:
             aws_lambda = keyword(node, "FunctionName") is not None
             if aws_lambda or not self._may_run_model(module, func):
                 return ""
@@ -2272,15 +2315,16 @@ class Project:
         return (distinctive or found.hidden == LIKELY) and _imports_langchain(module)
 
     def _uses_other_api(self, module: Module, node: ast.Call, func: ast.Attribute) -> bool:
-        """Whether this runs a model through a part of the OpenAI library that is not in SDK_APIS."""
+        """Whether this runs a model through a part of a supported library that is not in SDK_APIS."""
         names, expr = [], func.value
         while isinstance(expr, ast.Attribute) and len(names) < 6:
             names.append(expr.attr)
             expr = expr.value
-        starts_work = func.attr == "create" and names[:1] in (["batches"], ["sessions"]) and names[1:2] != ["realtime"]
-        if not starts_work and (
+        starts_work = (*names[:1], func.attr) in _STARTS_WORK and names[1:2] != ["realtime"]
+        # Such as `completions.create` on an Anthropic client, which version 2.25.0 no longer has.
+        if not starts_work and self._sdk_api(module, func) is None and (
             keyword(node, "model") is None or _SDK_SETUP & set(names) or "types" in names
-            or func.attr in ("list", "retrieve", "update", "delete")
+            or func.attr in ("list", "retrieve", "update", "delete", "count_tokens")
         ):
             return False
         expr = func.value
@@ -2289,8 +2333,7 @@ class Project:
             expr = expr.value
             if module.qualname(expr) == "openai" and module.binding(expr) is None:
                 return True
-            target = self.resolve(module, expr)
-            if target is not None and target.api == "sdk":
+            if any(target.api == "sdk" for target in self.resolve_any(module, expr)):
                 return True
         return False
 
@@ -2330,7 +2373,7 @@ class Project:
         for module in self.app_modules:
             if module in active:
                 continue
-            use = self._unusual_use(module) if module not in listed else None
+            use = self._unusual_use(module) or _idle_import(module) if module not in listed else None
             if use is not None:
                 self.unfollowed.append(Unfollowed(module, use, SAFEGUARDS, _UNUSUAL))
             if use is not None or module in listed:
@@ -2411,8 +2454,10 @@ def _other_model(dotted: str) -> str | None:
     if parts[-1].startswith("from_"):  # such as HuggingFacePipeline.from_model_id
         parts.pop()
     package, name = parts[0], parts[-1]
-    if (package, name) in LANGCHAIN_MODELS:
+    if (package, name) in LANGCHAIN_MODELS or (package, name) in SDK_CLIENTS:
         return None
+    if package == "anthropic":  # such as AnthropicBedrock, whose defaults were not checked
+        return name if re.fullmatch(r"(Async)?Anthropic\w+(?<!Error)", name) else None
     older = package in _OLDER_PACKAGES and len(parts) > 2 and parts[1] in _MODEL_MODULES
     is_model = older and name[:1].isupper() and not name.endswith(("Error", "Exception"))
     return name if is_model or name in _OTHER_MODELS.get(package, ()) else None
@@ -2422,16 +2467,25 @@ def _imports_langchain(module: Module) -> bool:
     return any(map(_is_langchain, module.imports.values()))
 
 
-def _imports_sdk(module: Module) -> bool:
-    return any(origin.partition(".")[0] in ("openai", "groq") for origin in module.imports.values())
+# The libraries whose clients work alike. Groq's copies OpenAI's.
+_SDK_PACKAGES = {"openai": ("openai", "groq"), "anthropic": ("anthropic",)}
+
+
+def _sdk_of(kind: str) -> str:
+    return "anthropic" if kind in ANTHROPIC_KINDS else "openai"
+
+
+def _imports_sdk(module: Module, sdk: str) -> bool:
+    return any(origin.partition(".")[0] in _SDK_PACKAGES[sdk] for origin in module.imports.values())
 
 
 # What shows that a call to an API with a common name is an AI call, by method or by kind. A database call such as
-# `survey.responses.create(text=...)` has none of these.
+# `survey.responses.create(text=...)`, or a text message sent with Twilio's `messages.create`, has none of these.
 _AI_ARGUMENTS = {
     "stream": ("model", "input", "prompt", "response_id"), "create_variation": ("image",),
     "responses": ("model", "input", "prompt"), "completions": ("prompt", "messages"), "embeddings": ("input",),
     "audio": ("model",), "image": ("prompt",), "moderation": ("input",), "video": ("prompt",),
+    "messages": ("model", "max_tokens", "messages"),
 }
 
 
@@ -2458,7 +2512,7 @@ def _visible_arguments(module: Module, node: ast.Call) -> set[str | None]:
     return {k.arg for k in node.keywords} | {_text_key(key) for key in keys}
 
 
-_CLIENT_NAME = re.compile(r"(client|llm|(^|_)ai)s?_*$|openai|groq", re.IGNORECASE)
+_CLIENT_NAME = re.compile(r"(client|llm|(^|_)ai)s?_*$|openai|groq|anthropic|claude", re.IGNORECASE)
 
 
 def _names_a_client(module: Module, receiver: ast.expr) -> bool:
@@ -2496,6 +2550,9 @@ def _names_a_model(dotted: str) -> bool:
     if parts[0] in ("openai", "groq"):
         resources = {path[0] for path in SDK_APIS} | {"beta"} | _OLD_OPENAI
         return len(parts) == 1 or (parts[0], parts[1]) in SDK_CLIENTS or parts[1] in resources
+    if parts[0] == "anthropic":
+        known = (parts[0], parts[-1]) in SDK_CLIENTS or parts[1:2] == ["resources"]
+        return len(parts) == 1 or known or _other_model(dotted) is not None
     if not _is_langchain(dotted) or len(parts) == 1:
         return False
     name = next((p for p in reversed(parts) if p[:1].isupper()), parts[-1])
@@ -2505,6 +2562,15 @@ def _names_a_model(dotted: str) -> bool:
         (parts[0], name) in LANGCHAIN_MODELS or name in AGENT_FACTORIES or name in ("AgentExecutor", "StateGraph")
         or _suggests_library_model(dotted, name) == LIKELY
     )
+
+
+def _idle_import(module: Module) -> ast.stmt | None:
+    """An import of an Anthropic client that the file never uses, so that its purpose is out of sight."""
+    for node in module.nodes:
+        for name, origin in _imported_names(node, []):
+            if origin.startswith("anthropic") and _names_a_model(origin) and name not in module.uses(None):
+                return node
+    return None
 
 
 def _only_a_type(module: Module, node: ast.AST) -> bool:
@@ -2680,7 +2746,8 @@ def _visible_layers(module: Module, expr: ast.AST) -> tuple[ast.Call, ...]:
     return tuple(layers)
 
 
-_OPENAI_MODELS = ("gpt-", "o1", "o3", "chatgpt", "text-davinci")  # as init_chat_model in LangChain 1.7.1
+# How model names start, for each provider that init_chat_model works out from the name in LangChain 1.7.1.
+_MODEL_STARTS = {"openai": ("gpt-", "o1", "o3", "chatgpt", "text-davinci"), "anthropic": ("claude",)}
 
 
 def _names_its_model(agent: ast.Call) -> bool:
@@ -2695,7 +2762,8 @@ def _init_model_library(call: ast.Call) -> str | None:
         name = str(provider.value)
     elif provider is None and isinstance(model, ast.Constant) and isinstance(model.value, str):
         prefix, colon, _ = model.value.partition(":")
-        name = prefix if colon else "openai" if model.value.lower().startswith(_OPENAI_MODELS) else ""
+        starts = (known for known, words in _MODEL_STARTS.items() if model.value.lower().startswith(words))
+        name = prefix if colon else next(starts, "")
     else:
         return "unknown"
-    return name if name in ("openai", "groq") else None
+    return name if name in ("openai", "groq", "anthropic") else None
