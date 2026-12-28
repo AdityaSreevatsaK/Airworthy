@@ -79,3 +79,14 @@ def test_names_that_hide_an_import_are_not_mistaken_for_it(check):
     code = "import ollama\nollama.generate('x')\ndef f(ollama): return ollama.chat('x')\n"
     assert places(check(app=code)) == {("app.py", 2, "ollama")}
     assert check(app="import ollama\nollama.chat('x')", ollama="def chat(x): return x").unchecked == []
+
+
+def test_a_file_that_imports_only_error_types_is_not_listed(check):
+    errors = "from anthropic import APIError\nfrom litellm.exceptions import RateLimitError\n"
+    assert check(app=errors).unchecked == []
+    assert places(check(app=errors + "from anthropic import Anthropic\n")) == {("app.py", 3, "anthropic")}
+
+
+def test_the_projects_own_pyw_module_is_not_taken_for_the_library(check, tmp_path):
+    (tmp_path / "cohere.pyw").write_text("def chat(x): return x", encoding="utf-8")
+    assert check(app="import cohere\ncohere.chat('x')").unchecked == []

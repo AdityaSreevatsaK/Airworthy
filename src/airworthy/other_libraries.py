@@ -13,7 +13,7 @@ from collections import defaultdict
 
 from .analysis import SAFEGUARDS, Binding, Module, build_module, literal_text
 from .findings import Unchecked
-from .source import SourceFile
+from .source import SourceFile, is_python_name
 
 _BEDROCK = "bedrock-runtime"
 # Imported package -> (name in the report, the rest of the path of a call that runs a model).
@@ -62,13 +62,15 @@ _LIBRARIES = {
 }
 # Steps that change the settings of a client or the form of the answer, but not which call is made.
 _SAME_CALL = re.compile(r"\.(with_options\(\)|copy\(\)|with_raw_response|with_streaming_response|beta)(?=\.)")
+# Imports that only serve to catch errors, such as `anthropic.APIError` and `litellm.exceptions.Timeout`.
+_ERROR_TYPES = re.compile(r"(Error|Exception|Timeout)$|\.(exceptions|errors)(\.|$)")
 _MAX_DEPTH = 40  # names followed one after another; generated code can have far more
 _NOTHING: frozenset[str] = frozenset()
 
 
 def find_other_libraries(sources: list[SourceFile]) -> list[Unchecked]:
     """AI calls made through unsupported libraries, or the import where no call can be followed."""
-    own = {source.rel.removeprefix("src/").split("/")[0].removesuffix(".py") for source in sources}
+    own = {_top_module(source) for source in sources}
     found = []
     for source in sources:
         if source.tree is None or source.is_test:
@@ -82,27 +84,41 @@ def find_other_libraries(sources: list[SourceFile]) -> list[Unchecked]:
             name = _LIBRARIES[package][0]
             places = [(at, f"{name} is not a supported library, so this call was not checked")
                       for at in sorted(calls[package])]
-            places = places or [(line, f"{name} is not a supported library. It is imported here, but its calls "
-                                       "could not be followed")]
+            if not places and line is not None:
+                places = [(line, f"{name} is not a supported library. It is imported here, but its calls "
+                                 "could not be followed")]
             found += [Unchecked(rule, source.rel, at, reason) for at, reason in places for rule in SAFEGUARDS]
     return found
+
+
+def _top_module(source: SourceFile) -> str:
+    """The first part of the name a file is imported by: `shop` for shop/app.py, src/shop/app.py and shop.pyw."""
+    first = source.rel.removeprefix("src/").split("/")[0]
+    return first.rpartition(".")[0] if is_python_name(first) else first
 
 
 def _package(dotted: str) -> str | None:
     return next((package for package in _LIBRARIES if f"{dotted}.".startswith(f"{package}.")), None)
 
 
-def _imported_libraries(tree: ast.Module, own: set[str]) -> dict[str, int]:
-    """The unsupported libraries a file imports, with the line. `own` are the project's modules, which come first."""
-    lines: dict[str, int] = {}
+def _imported_libraries(tree: ast.Module, own: set[str]) -> dict[str, int | None]:
+    """The unsupported libraries a file imports, with the line, or None if it imports only their error types.
+
+    `own` are the project's modules, which come first.
+    """
+    lines: dict[str, int | None] = {}
     names_bedrock = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant):
             names_bedrock = names_bedrock or node.value == _BEDROCK
         for _, _, dotted in _imports(node):
             package = _package(dotted)
-            if package is not None and package not in own:
-                lines[package] = min(node.lineno, lines.get(package, node.lineno))
+            if package is None or package in own:
+                continue
+            if _ERROR_TYPES.search(dotted):
+                lines.setdefault(package, None)
+            else:
+                lines[package] = min(node.lineno, lines.get(package) or node.lineno)
     if not names_bedrock:
         lines.pop("boto3", None)
     return lines

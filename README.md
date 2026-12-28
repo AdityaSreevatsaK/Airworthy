@@ -199,9 +199,11 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - Only Python files (`.py` and `.pyw`) are read. Keys in `.env`, notebooks, YAML or version history
   are not found, and settings made in gateways, proxies or environment variables are not seen.
 - Only the OpenAI SDK, Groq SDK and LangChain are recognised, and only the LangChain models
-  [listed above](#supported-langchain-models) are fully checked. Calls through other libraries are
-  not mentioned, even in an app that also uses a supported one. The report lists files that import a
-  supported library but show no call that could be followed.
+  [listed above](#supported-langchain-models) are fully checked. Calls through `anthropic`,
+  `litellm`, `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon
+  Bedrock (`boto3`) are listed under "Could not be checked". Calls through any other library are not
+  mentioned. The report also lists files that import a supported library but show no call that could
+  be followed.
 - `**options` and clients passed in as parameters are listed as "could not be checked", even if the
   code that supplies them is in the same project. A call that takes `**options` may also turn
   streaming on without this being seen.
@@ -228,6 +230,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 
 - `source.py` reads the files, and `analysis.py` finds AI calls. `later.py` follows coroutines and
   streams to where they are awaited or read.
+- `other_libraries.py` finds AI calls made through libraries that are not supported.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
   settings, `deadlines.py` for limits set around a call, `loops.py` for hand-written agent loops and
   `graphs.py` for LangGraph graphs.
