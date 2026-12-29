@@ -208,6 +208,7 @@ class AICall:
     target: Target
     kind: str  # langchain, or one of the kinds in SDK_APIS
     wrapper: str | None = None  # logged | thread
+    stream_in_options: bool = False  # a ** dictionary may ask for a stream, as far as it can be followed
 
     @property
     def method(self) -> str:
@@ -225,7 +226,9 @@ class AICall:
     def streaming(self) -> bool:
         """Whether the answer is streamed, or may be because a flag decides at run time."""
         flag = self._stream_flag
-        return self.visibly_streams or flag is not None and not isinstance(flag, ast.Constant)
+        if flag is not None and not isinstance(flag, ast.Constant):
+            return True
+        return self.stream_in_options or self.visibly_streams
 
     @property
     def visibly_streams(self) -> bool:

@@ -20,6 +20,7 @@ from .analysis import (
     _OTHER_PROVIDER, _init_model_library, attr_name, dict_value, is_none, keyword, method_of, not_supported, setting,
 )
 from .deadlines import Deadlines
+from .dictionaries import ABSENT, UNSEEN
 from .findings import Edit, Finding, Unchecked
 from .graphs import Graphs
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
@@ -59,6 +60,8 @@ def span(module: Module, node: ast.expr) -> tuple[tuple[int, int], tuple[int, in
 
 def check_calls(project: Project, options: FixOptions) -> tuple[list[Finding], list[Unchecked]]:
     values = Values(project)
+    for call in project.calls:
+        call.stream_in_options = _streams_by_options(values, call)
     timeouts, unknown_timeouts = check_timeouts(project, options, values)
     tokens, unknown_tokens = check_tokens(project, options, values)
     findings = [
@@ -68,8 +71,17 @@ def check_calls(project: Project, options: FixOptions) -> tuple[list[Finding], l
     return findings, unknown_timeouts + unknown_tokens
 
 
+def _streams_by_options(values: Values, call: AICall) -> bool:
+    """Whether a ** dictionary of a call may ask for a stream."""
+    slots = [found[0] for found in values.in_dictionaries(call.module, call.node, ("stream",))]
+    return any(
+        not (isinstance(slot[1], ast.Constant) and not slot[1].value) for slot in slots if slot not in (ABSENT, UNSEEN)
+    )
+
+
 # Why a setting could not be checked.
-_VIA_KWARGS = "options are passed in as ** arguments, which are not followed"
+_VIA_KWARGS = "options are passed in as ** arguments, which could not be followed"
+_IN_OPTIONS = "a ** dictionary passed here may already set it, and setting it twice is an error"
 _VIA_HTTP_CLIENT = "a custom http_client may set its own limit"
 _VIA_CLIENT = "an SDK client is passed to this model, and that client's own timeout applies instead"
 _VIA_EXTRAS = "options are passed in a dictionary that could not be followed"
@@ -126,12 +138,26 @@ def _why_untraced(target: Target) -> str:
 def _effective(
     values: Values, module: Module, layers: list[ast.Call], names: tuple[str, ...], timeout: bool = False,
 ) -> tuple[Option, ast.Call | None]:
-    """The first layer, most specific first, that says anything about an option."""
+    """The first layer, most specific first, that says anything about an option.
+
+    A layer that sets it only some of the time leaves the later ones to count, with less certainty.
+    """
+    sometimes = False
     for layer in layers:
         option = values.option(module, layer, names, timeout)
         if option.state is not State.MISSING:
+            if sometimes and option.state is State.NONE:
+                option = replace(option, certain=False)
             return option, layer
-    return MISSING, None
+        sometimes = sometimes or not option.certain
+    return replace(MISSING, certain=not sometimes), None
+
+
+def _would_clash(values: Values, module: Module, node: ast.expr, names: tuple[str, ...]) -> bool:
+    """Whether adding one of these keywords to a call could repeat a key of its ** arguments."""
+    if not isinstance(node, ast.Call) or any(keyword(node, name) is not None for name in names):
+        return False  # a keyword that is already there is replaced
+    return values.may_hold(module, node, names)
 
 
 def _calls_by_origin(project: Project) -> dict[ast.Call, list[AICall]]:
@@ -219,25 +245,34 @@ def _retries(values: Values, target: Target, calls: tuple[AICall, ...]) -> int |
     for module, layers, call in places:
         if values.changed(target, "max_retries"):
             return None
-        layer = next((x for x in layers if setting(x, ("max_retries",)) is not State.MISSING), None)
-        if layer is not None:
-            home, value = values.home(module, layer), keyword(layer, "max_retries")
-        elif target.origin is None and call is not None:
-            option, value, home = values.module_option(call, "max_retries")
-            if option.state is State.UNKNOWN:
+        written: list[tuple[Module, ast.expr]] = []
+        for layer in layers:
+            direct = keyword(layer, "max_retries")
+            if direct is not None:
+                written.append((values.home(module, layer), direct))
+                break
+            slots = [found[0] for found in values.in_dictionaries(module, layer, ("max_retries",))]
+            if UNSEEN in slots:
                 return None
-        else:
-            home, value = module, None
-        if value is None:
-            if layer is not None:
-                return None  # given in ** arguments
-            most = max(most, DEFAULT_RETRIES)
-            continue
-        for found in values.written(home, value):
-            number = found[1].value if found is not None and isinstance(found[1], ast.Constant) else None
-            if type(number) is not int:
-                return None
-            most = max(most, number)
+            written += [slot for slot in slots if slot is not ABSENT]
+            if ABSENT not in slots:
+                break
+        else:  # some way through sets none on any layer
+            value = None
+            if target.origin is None and call is not None:
+                option, value, home = values.module_option(call, "max_retries")
+                if option.state is State.UNKNOWN:
+                    return None
+            if value is None:
+                most = max(most, DEFAULT_RETRIES)
+            else:
+                written.append((home, value))
+        for home, value in written:
+            for found in values.written(home, value):
+                number = found[1].value if found is not None and isinstance(found[1], ast.Constant) else None
+                if type(number) is not int:
+                    return None
+                most = max(most, number)
     return most
 
 
@@ -260,14 +295,23 @@ def _constructor_timeout(values: Values, target: Target) -> tuple[Option, str]:
     """The timeout given to a client, and why it is unknown if it is."""
     assert target.origin is not None and target.module is not None
     option = values.option(target.module, target.origin, _timeout_names(target), timeout=True)
+
+    def in_options(*names: str) -> bool:  # a client that only a ** dictionary may give
+        return option.state is State.MISSING and values.may_hold(target.module, target.origin, names)
+
     if _is_chat_anthropic(target):
-        if any(setting(target.origin, (name,)) is State.SET for name in ("client", "async_client")):
+        clients = ("client", "async_client")
+        if any(setting(target.origin, (name,)) is State.SET for name in clients) or in_options(*clients):
             return Option(State.UNKNOWN), _VIA_CLIENT
         if option.state is State.MISSING and setting(target.origin, ("http_async_client",)) is State.SET:
+            return Option(State.UNKNOWN), _VIA_HTTP_CLIENT
+        if in_options("http_async_client"):
             return Option(State.UNKNOWN), _VIA_HTTP_CLIENT
     # A custom http_client can carry its own timeout, but only the SDKs and ChatAnthropic honour it.
     honoured = target.api == "sdk" or _is_chat_anthropic(target)
     custom = keyword(target.origin, "http_client") if honoured else None
+    if honoured and custom is None and in_options("http_client"):
+        return Option(State.UNKNOWN), _VIA_HTTP_CLIENT
     if option.state in (State.SET, State.NONE) or custom is None:
         return option, _VIA_KWARGS
     if target.api == "sdk" and _leaves_sdk_timeout(target.module, custom, target.library):
@@ -306,6 +350,8 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         seconds = format(options.timeout or TIMEOUT_SECONDS.get(target.library, DEFAULT_TIMEOUT_SECONDS), "g")
         if none is not None and not none.literal:
             why_manual = why_manual or _SET_ELSEWHERE
+        if not why_manual and _would_clash(values, module, node, _timeout_names(target)):
+            why_manual = _IN_OPTIONS
         edit = None
         if not why_manual:
             edit = Edit("timeout", *span(module, node), "timeout", seconds, _timeout_names(target))
@@ -358,8 +404,10 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             if later in (State.SET, State.UNKNOWN):
                 continue
         # With no call that is known to use it, each call may set its own limit.
+        missing = [c for c, s in calls.items() if s is State.MISSING]
+        sometimes = not option.certain or bool(missing) and not any(given[c][0].certain for c in missing)
         add(target.module, target.origin, target, option if option.state is State.NONE else None,
-            not target.certain or not calls, _why_unsure(target),
+            not target.certain or not calls or sometimes, _why_unsure(target),
             tuple(c for c in direct if calls[c] is State.MISSING))
 
     for agent in project.agents:
@@ -385,6 +433,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         elif option.state is State.SET or call.target.origin is not None:
             continue  # visible here, or already judged at the constructor
         elif option.state is State.MISSING and call.target.certain:  # the module-level `openai` client
+            sometimes = not option.certain
             option, _, _ = values.module_option(call, "timeout")
             if option.state is State.UNKNOWN:
                 unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, _MODULE_TIMEOUT))
@@ -392,7 +441,8 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 none = replace(option, literal=False) if option.state is State.NONE else None
                 doubted = Also.ANOTHER in call.target.also
                 manual = manual or (_ANOTHER if doubted else "")
-                add(call.module, call.node, replace(call.target, module=call.module), none, doubted, manual, (call,))
+                target = replace(call.target, module=call.module)
+                add(call.module, call.node, target, none, doubted or sometimes, manual, (call,))
         else:
             reason = reasons[call] if call.target.certain or limited[call] is None else _why_untraced(call.target)
             unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, reason))
@@ -1016,6 +1066,8 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
                 possible = True
             if not option.literal:
                 manual = manual or _SET_ELSEWHERE
+        if not manual and _would_clash(values, module, node, names):
+            manual = _IN_OPTIONS
         edit = None
         if not manual:
             edit = Edit("tokens", *span(module, node), name, str(budget), names)
@@ -1044,6 +1096,9 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         option = values.option(call.module, call.node, names)
         direct = option.state
         state = _with_extras(direct, keyword(call.node, "extra_body"), names)
+        if state is State.MISSING and keyword(call.node, "extra_body") is None:
+            if values.may_hold(call.module, call.node, ("extra_body",)):
+                state = State.UNKNOWN
         if state is State.UNKNOWN:
             reason = _VIA_KWARGS if direct is State.UNKNOWN else _VIA_EXTRAS
             unchecked.append(Unchecked(3, call.module.rel, call.node.lineno, reason))
@@ -1065,7 +1120,7 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         manual = manual or _old_name(call.node, name, option)
         # The limit belongs to the call, so it does not matter which client of the SDK makes it.
         is_sdk_call = (call.target.certain or call.target.is_async is not None) and Also.ANOTHER not in call.target.also
-        add(call.module, call.node, name, names, option, not is_sdk_call, manual)
+        add(call.module, call.node, name, names, option, not is_sdk_call or not option.certain, manual)
 
     for agent in project.agents:
         if agent.api == "agent" and agent.library not in ("unknown", "anthropic"):
@@ -1080,15 +1135,18 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         option = values.option(target.module, target.origin, CHAT_TOKENS)
         direct = option.state
         state = _with_extras(direct, extra, CHAT_TOKENS)
+        if state is State.MISSING and extra is None and values.may_hold(target.module, target.origin, ("model_kwargs",)):
+            state = State.UNKNOWN
         # LangChain limits the older text models itself, unless told not to with max_tokens=-1.
         if state is State.SET or target.kind == "text" and state is not State.NONE:
             continue
-        calls = {
+        limits = {
             c: _effective(
                 values, c.module, [layer for layer in c.settings if layer is not target.origin], CHAT_TOKENS
-            )[0].state
+            )[0]
             for c in users[target.origin]
         }
+        calls = {c: limit.state for c, limit in limits.items()}
         reasons = dict.fromkeys(calls, _VIA_KWARGS)
         for call, given in calls.items():
             later = values.later_option(target, "max_tokens", call)[0].state
@@ -1116,8 +1174,10 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
             manual = "model_kwargs is also used here, so the two could conflict"
         elif any(c.streaming for c in calls):
             manual = "this model's answers are streamed, so it is left for you to change"
+        missing = [c for c, s in calls.items() if s is State.MISSING]
+        sometimes = not option.certain or bool(missing) and not any(limits[c].certain for c in missing)
         add(target.module, target.origin, "max_tokens", CHAT_TOKENS,
-            replace(option, state=state), not target.certain, manual)
+            replace(option, state=state), not target.certain or sometimes, manual)
     return findings, unchecked
 
 

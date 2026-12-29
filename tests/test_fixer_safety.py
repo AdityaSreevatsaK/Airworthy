@@ -215,3 +215,19 @@ def test_a_failing_log_handler_does_not_print_the_error_text(tmp_path, monkeypat
     printed = capsys.readouterr().err
     assert "Logging error" in printed and "Traceback" in printed
     assert "SECRET" not in printed
+
+
+def test_no_keyword_is_added_where_a_dictionary_may_already_hold_it(fix):
+    calls = (
+        "from openai import OpenAI\nimport openai\n"
+        "def ask(q):\n    options = {'model': 'm', 'messages': q}\n"
+        "    if q: options['max_completion_tokens'] = 9\n    return openai.chat.completions.create(**options)\n"
+        "def tell(q):\n    options = {'model': 'm', 'messages': q}\n"
+        "    if q: options['timeout'] = 9\n    return openai.chat.completions.create(**options)\n"
+        "def say(q):\n    options = {'model': 'm', 'messages': q}\n    return openai.chat.completions.create(**options)\n"
+    )
+    text = (fix({"bot.py": calls}, "--only", "timeout", "--only", "tokens") / "bot.py").read_text()
+    ask, tell, say = text.split("def ")[1:]
+    assert "max_completion_tokens=" not in ask and "timeout=60" in ask
+    assert "timeout=60" not in tell and "max_completion_tokens=4096" in tell
+    assert "timeout=60" in say and "max_completion_tokens=4096" in say
