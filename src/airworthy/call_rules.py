@@ -24,7 +24,7 @@ from .findings import Edit, Finding, Unchecked
 from .graphs import Graphs
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
 from .loops import Ends, Loop, is_endless, loop_ends, loop_test
-from .values import MISSING, Option, Values
+from .values import MISSING, Calls, Option, Values
 
 TIMEOUT = ("timeout", "request_timeout")
 CHAT_ANTHROPIC_TIMEOUT = (*TIMEOUT, "default_request_timeout")
@@ -145,6 +145,34 @@ def _calls_by_origin(project: Project) -> dict[ast.Call, list[AICall]]:
 # -- 1. timeouts ----------------------------------------------------------------
 
 
+# The clients each SDK takes and, if one sets no timeout, replaces with its own default. Anthropic refuses
+# those of `httpx`, and Groq those of `httpx2` (anthropic 2.25.0, groq 1.7.0, openai 3.76.1).
+_HTTPX_CLIENTS = {
+    library: {f"{package}.{kind}" for package in packages for kind in ("Client", "AsyncClient")}
+    for library, packages in (("openai", ("httpx", "httpx2")), ("groq", ("httpx",)), ("anthropic", ("httpx2",)))
+}
+
+
+def _leaves_sdk_timeout(module: Module, client: ast.expr, library: str) -> bool:
+    """Whether an http_client is certainly an httpx client that was given no timeout."""
+    made = [client]
+    if isinstance(client, (ast.Name, ast.Attribute)):
+        if module.partly_hidden(client):
+            return False
+        made = [v for v in module.lookup(client) if v not in module.annotations]
+        written = ast.unparse(client) + ".timeout"
+        if any(
+            isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and ast.unparse(n) == written
+            for n in module.nodes
+        ):
+            return False
+    return bool(made) and all(
+        isinstance(v, ast.Call) and module.qualname(v.func) in _HTTPX_CLIENTS.get(library, ()) and not v.args
+        and all(k.arg not in (None, "timeout") for k in v.keywords)
+        for v in made
+    )
+
+
 def _timeout_text(target: Target, none: Option | None, retries: int | None) -> tuple[str, str]:
     """Severity and explanation. See docs/library-defaults.md."""
     if none is not None:
@@ -241,6 +269,8 @@ def _constructor_timeout(values: Values, target: Target) -> tuple[Option, str]:
     honoured = target.api == "sdk" or _is_chat_anthropic(target)
     custom = keyword(target.origin, "http_client") if honoured else None
     if option.state in (State.SET, State.NONE) or custom is None:
+        return option, _VIA_KWARGS
+    if target.api == "sdk" and _leaves_sdk_timeout(target.module, custom, target.library):
         return option, _VIA_KWARGS
     for value in [custom, *target.module.lookup(custom)]:
         if isinstance(value, ast.Call):
@@ -752,8 +782,9 @@ def _is_generator(module: Module, function: ast.AST) -> bool:
 def _caller_handling(values: Values, module: Module, function: ast.AST, depth: int) -> int:
     """What every caller of a function does about its failures, or UNKNOWN if they differ.
 
-    A function that calls itself runs out of depth, so it is UNKNOWN too. Answers are kept for
-    each depth, because functions that call each other many times would otherwise multiply.
+    A function's plain calls to itself are left out, because their errors come back to the same
+    function and on to its other callers. Answers are kept for each depth, because functions that call
+    each other many times would otherwise multiply.
     """
     key = (function, depth)
     kept = values.project.caller_handling
@@ -764,21 +795,48 @@ def _caller_handling(values: Values, module: Module, function: ast.AST, depth: i
         if around and function in _leaving(values):
             around = None
         follow_up = around is not None and depth < _MAX_CALLERS_UP
-        calls = values.calls_of(function, decorated=True) if follow_up else None
-        if calls is not None and calls.known:
-            when = when_called(module, function)
-            results = {_handling(values, m, c, when, depth + 1) for m, c in calls.known}
+        calls = _callers(values, module, function) if follow_up else None
+        when = when_called(module, function)
+        known, possible = [
+            [(m, c) for m, c in group if not _comes_back(m, c, function, when)]
+            for group in ((calls.known, calls.possible) if calls is not None else ((), ()))
+        ]
+        if known:
+            results = {_handling(values, m, c, when, depth + 1) for m, c in known}
             result = results.pop() if len(results) == 1 else Handling.UNKNOWN
             # A call that may be to this function counts only against what the known ones show.
             if result in (Handling.YES, Handling.SWALLOWED) and any(
                 _handling(values, m, c, when, depth + 1) not in (Handling.YES, Handling.SWALLOWED)
-                for m, c in calls.possible
+                for m, c in possible
             ):
                 result = Handling.UNKNOWN
         for local in around or ():
             result = _with_what_follows(local, result)
         kept[key] = result
     return kept[key]
+
+
+def _callers(values: Values, module: Module, function: ast.AST) -> Calls | None:
+    """The calls of a project function, also if another has its name but every call shows which one it means."""
+    calls = values.calls_of(function, decorated=True)
+    if calls is not None or module.scope(function) is not module.tree:
+        return calls
+    found = [(m, c, values.project.find_function(m, c.func)) for m, c in values.project.callers.get(function.name, ())]
+    if any(target is None for _, _, target in found):
+        return None
+    return Calls(tuple((m, c) for m, c, target in found if target[1] is function))
+
+
+def _comes_back(module: Module, call: ast.Call, function: ast.AST, when: When) -> bool:
+    """Whether a call is a function's call to itself, with any error raised right back in that function."""
+    if module.function(call) is not function or _may_run_later(module, call):
+        return False
+    parent = module.parents[call]
+    if when is When.NOW:
+        return True
+    if when is When.AWAITED:
+        return isinstance(parent, ast.Await)
+    return isinstance(parent, ast.YieldFrom) or isinstance(parent, (ast.For, ast.AsyncFor)) and call is parent.iter
 
 
 def _leaving(values: Values) -> set[ast.AST]:

@@ -629,7 +629,8 @@ def build_module(source: SourceFile) -> Module:
                 module.within[child] = part_of
     for node in module.nodes:
         _record_imports(module, node, package)
-        _record_bindings(module, node)
+        if not _stands_in_for_import(module, node, package):
+            _record_bindings(module, node)
     for values in module.bindings.values():
         values.sort(key=lambda v: (v.lineno, v.col_offset))
     for node in module.nodes:
@@ -667,6 +668,26 @@ def _imported_names(node: ast.AST, package: list[str]):
             if node.level and origin.partition(".")[0] in SUPPORTED_PACKAGES:
                 origin = "." + origin  # the project's own openai.py, not the library
             yield alias.asname or alias.name, origin
+
+
+_NOT_INSTALLED = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+
+
+def _stands_in_for_import(module: Module, node: ast.AST, package: list[str]) -> bool:
+    """Whether this is the None of `except ImportError: litellm = None`, after a `try` that imports the name.
+
+    None is never called, so what is done with the name is done with the library.
+    """
+    if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and node.value.value is None):
+        return False
+    handler = module.parents[node]
+    if not isinstance(handler, ast.ExceptHandler):
+        return False
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    if not any(t is None or isinstance(t, ast.Name) and t.id in _NOT_INSTALLED for t in types):
+        return False
+    imported = {name for tried in module.parents[handler].body for name, _ in _imported_names(tried, package)}
+    return all(isinstance(target, ast.Name) and target.id in imported for target in node.targets)
 
 
 def _assignments(node: ast.AST) -> list[tuple[ast.AST, ast.AST]]:

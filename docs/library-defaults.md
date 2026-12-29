@@ -32,6 +32,14 @@ upgrading.
   120-second gap limit between chunks on async streams. Neither limits a slow but live request.
 - The SDK timeouts apply to each attempt and each wait for data, not to the whole call. "About 30
   minutes" (OpenAI and Anthropic) and "about 3 minutes" (Groq) are three attempts at the default.
+- An SDK client given an `http_client` uses that client's timeout, unless it equals httpx's default
+  of 5 s, which is taken as not set. So a plain `httpx.Client()` leaves the SDK's own default: 600 s
+  for OpenAI, 60 s for Groq (`openai/_base_client.py` and `groq/_base_client.py`; confirmed by
+  building the clients). Groq takes only `httpx` clients, OpenAI takes `httpx` and `httpx2` ones,
+  and Anthropic only `httpx2` ones: it raises `TypeError` for an `httpx` client. Airworthy reports
+  the missing timeout for a client that is plainly `httpx.Client()` or `httpx.AsyncClient()` (or, for
+  OpenAI and Anthropic, the `httpx2` ones) with no `timeout`. An explicit 5 s on the `http_client` is
+  still counted as a limit, although the SDK ignores it.
 - `timeout` is accepted by the client, `with_options` and each call. In LangChain it is accepted by
   the constructor, `init_chat_model`, `.bind()` and `invoke`.
 
