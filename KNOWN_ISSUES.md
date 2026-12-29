@@ -3,7 +3,7 @@
 Last updated 30 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 688 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
+the tidy app), and all 694 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
 the version of 25 December 2026. It has not been run on this version.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -109,6 +109,16 @@ Clients and models passed as parameters:
   not followed at all if it is given another name or passed to a function, or if a key is worked out
   in any way other than a loop over a dictionary that the project writes out and does not import from
   another file. If every client kept under a key has a timeout, nothing is listed.
+
+Settings changed after a client or model is made:
+
+- `client.timeout = 20`, `setattr(client, "timeout", 20)` and
+  `object.__setattr__(client, "timeout", 20)` are read. Other ways are not seen, so a finding can be
+  wrong: `client.__setattr__(...)`, `patch.object`, writing to `client.__dict__` or `vars(client)`,
+  `setattr` under another name, and a project function that does the setting for an object that is
+  not a parameter or a followed client.
+- If the name given to `setattr` is worked out as the code runs, the timeout or answer length limit
+  that it may change is listed as "could not be checked".
 
 Options passed as `**` arguments:
 

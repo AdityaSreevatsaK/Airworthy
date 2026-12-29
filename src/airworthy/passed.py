@@ -104,11 +104,12 @@ class Passed:
         found = set()
         for module in self.project.app_modules:
             for node in module.nodes:
-                if not self.values.is_setting_change(node) or getattr(node.value, "id", "") in ("self", "cls"):
+                change = self.values.setting_change(module, node)
+                if change is None or getattr(change.holder, "id", "") in ("self", "cls"):
                     continue
-                if any(t.origin is not None for t in self.project.resolve_any(module, node.value)):
+                if any(t.origin is not None for t in self.project.resolve_any(module, change.holder)):
                     continue
-                found |= {s.target.origin for s in self._follow(module, node.value)[0]}
+                found |= {s.target.origin for s in self._follow(module, change.holder)[0]}
         return found
 
     def _follow(self, module: Module, expr: ast.AST) -> tuple[list[Source], bool]:

@@ -62,6 +62,17 @@ def test_a_timeout_set_after_the_client_is_made_counts(check, code, expected):
 
 
 @pytest.mark.parametrize("code, expected", [
+    ("client = OpenAI()\nsetattr(client, 'timeout', 20)\n", []),
+    ("client = OpenAI(timeout=5)\nobject.__setattr__(client, 'timeout', None)\n", [(1, None)]),
+    ("client = OpenAI(timeout=5)\nsetattr(client, name, value)\n", [(1, "unchecked")]),
+    ("client = OpenAI()\nsetattr(client, 'user', 20)\n", [(1, "60")]),
+    ("def setattr(*args): pass\nclient = OpenAI()\nsetattr(client, 'timeout', 20)\n", [(1, "60")]),
+])
+def test_setattr_counts_as_setting_a_timeout(check, code, expected):
+    assert judged(check({"app.py": SDK + code + LIMITED}), 1) == expected
+
+
+@pytest.mark.parametrize("code, expected", [
     ("ChatOpenAI(timeout=5, base_url=url).invoke('x')", [(3, None)]),
     ("ChatOpenAI(timeout=5, openai_api_base=url).invoke('x')", [(3, None)]),
     ("ChatOpenAI(timeout=5, base_url=None).invoke('x')", [(3, "4096")]),
