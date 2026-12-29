@@ -122,6 +122,8 @@ def _hidden_agent_models(project: Project, rule_id: int, values: Values) -> list
         target = project.resolve(agent.module, model)
         untraced = target is None or target.origin is None
         other = not_supported(project.unsupported_models(agent.module, model))
+        if untraced and not other and values.passed.models(agent, model):
+            continue  # judged where those are created
         if untraced or other or Also.PASSED_IN in target.also:
             reason = other or (_AGENT_MODEL if untraced else _PASSED_IN)
             if reason == _AGENT_MODEL and _names_other_provider(values, agent.module, model):
@@ -160,9 +162,9 @@ def _would_clash(values: Values, module: Module, node: ast.expr, names: tuple[st
     return values.may_hold(module, node, names)
 
 
-def _calls_by_origin(project: Project) -> dict[ast.Call, list[AICall]]:
+def _calls_by_origin(calls: list[AICall]) -> dict[ast.Call, list[AICall]]:
     users: dict[ast.Call, list[AICall]] = defaultdict(list)
-    for call in project.calls:
+    for call in calls:
         if call.target.origin is not None:
             users[call.target.origin].append(call)
     return users
@@ -336,12 +338,28 @@ def _calls_through(project: Project, users: dict[ast.Call, list[AICall]]) -> dic
     return through
 
 
+def _models_passed_to_agents(project: Project, values: Values) -> Iterator[tuple[Target, ast.Call, bool]]:
+    """Agents given a model through a parameter, each with where the model is made and whether it is surely that one."""
+    for agent in project.agents:
+        assert agent.origin is not None
+        model = agent.origin.args[0] if agent.origin.args else keyword(agent.origin, "model")
+        if agent.api != "agent" or model is None:
+            continue
+        target = project.resolve(agent.module, model)
+        if target is None or target.origin is None:
+            sources = values.passed.models(agent, model)
+            for source in sources:
+                assert source.target.origin is not None
+                yield agent, source.target.origin, source.sure and len(sources) == 1
+
+
 def check_timeouts(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
     findings: list[Finding] = []
     unchecked = _hidden_agent_models(project, 1, values)
-    users = _calls_by_origin(project)
+    ai_calls = values.passed.calls
+    users = _calls_by_origin(ai_calls)
     deadlines = Deadlines(values)
-    limited = {call: deadlines.covers(call) for call in project.calls}
+    limited = {call: deadlines.covers(call) for call in ai_calls}
     covered = {call for call, answer in limited.items() if answer}
 
     def add(module: Module, node: ast.expr, target: Target, none: Option | None, possible: bool,
@@ -363,7 +381,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
 
     given: dict[AICall, tuple[Option, ast.expr | None]] = {}
     reasons: dict[AICall, str] = {}
-    for call in project.calls:
+    for call in ai_calls:
         layers = [c for c in call.settings if c is not call.target.origin]
         given[call] = (
             (Option(State.SET), None) if call in covered
@@ -379,6 +397,15 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 reasons[call] = _SET_LATER
 
     through = _calls_through(project, users)
+    doubted = {(call.target.origin, call) for call in values.passed.unsure}
+    run_elsewhere: set[ast.Call] = set()  # models in an agent that is not seen to run
+    for agent, made, sure in _models_passed_to_agents(project, values):
+        runs = users[agent.origin]
+        through[made] += runs
+        if not runs:
+            run_elsewhere.add(made)
+        if not sure:
+            doubted |= {(made, run) for run in runs}
     for target in project.constructors:
         assert target.origin is not None and target.module is not None
         option, reason = _constructor_timeout(values, target)
@@ -389,12 +416,13 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         # Only a limit around an agent's run says anything about the model inside it.
         calls |= {c: State.SET if c in covered else State.MISSING for c in through.get(target.origin, ())}
         hidden = [c for c, s in calls.items() if s is State.UNKNOWN]
-        if calls and not hidden and State.MISSING not in calls.values():
+        limits_all = bool(calls) and State.MISSING not in calls.values() and target.origin not in run_elsewhere
+        if limits_all and not hidden:
             continue
         if option.state is State.UNKNOWN:
             unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, reason))
             continue
-        if calls and State.MISSING not in calls.values():
+        if limits_all:
             unchecked += [Unchecked(1, c.module.rel, c.node.lineno, reasons[c]) for c in hidden]
             continue
         if not calls and target.api == "sdk":  # used somewhere out of sight
@@ -405,7 +433,9 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 continue
         # With no call that is known to use it, each call may set its own limit.
         missing = [c for c, s in calls.items() if s is State.MISSING]
-        sometimes = not option.certain or bool(missing) and not any(given[c][0].certain for c in missing)
+        sometimes = not option.certain or bool(calls) and not any(
+            given[c][0].certain and (target.origin, c) not in doubted for c in missing
+        )
         add(target.module, target.origin, target, option if option.state is State.NONE else None,
             not target.certain or not calls or sometimes, _why_unsure(target),
             tuple(c for c in direct if calls[c] is State.MISSING))
@@ -418,7 +448,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 add(agent.module, agent.origin, replace(agent, api="langchain"), None, False, _NAMED_MODEL)
 
     judged: set[ast.expr] = set()  # one with_options(timeout=None) can apply to many calls
-    for call in project.calls:
+    for call in ai_calls:
         if call.target.api not in ("sdk", "langchain"):
             continue
         option, layer = given[call]
@@ -1054,7 +1084,11 @@ def _old_name(call: ast.Call, name: str, option: Option) -> str:
 def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
     findings: list[Finding] = []
     unchecked = _hidden_agent_models(project, 3, values)
-    users = _calls_by_origin(project)
+    users = _calls_by_origin(values.passed.calls)
+    in_agents: dict[ast.Call, bool] = {}  # models passed to an agent, which sets no limit, and whether that is sure
+    for _, made, sure in _models_passed_to_agents(project, values):
+        in_agents[made] = sure or in_agents.get(made, False)
+    traced = {call.node for call in values.passed.calls if call.target.origin is not None}
 
     def add(module: Module, node: ast.Call, name: str, names, option: Option, possible: bool, manual: str) -> None:
         budget = _token_budget(node, options)
@@ -1083,7 +1117,7 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
             created = call.target.origin
             if _is_chat_anthropic(call.target) and (created is None or Also.PASSED_IN not in call.target.also):
                 continue  # it always sets a limit itself, which depends on the model
-            if created is None or Also.PASSED_IN in call.target.also:
+            if created is None and call.node not in traced or created is not None and Also.PASSED_IN in call.target.also:
                 state = _effective(
                     values, call.module, [layer for layer in call.settings if layer is not created], CHAT_TOKENS
                 )[0].state
@@ -1156,13 +1190,13 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
             unchecked.append(Unchecked(3, target.module.rel, target.origin.lineno, _LIMIT_LATER))
             continue
         hidden = [c for c, s in calls.items() if s is State.UNKNOWN]
-        if calls and all(s is State.SET for s in calls.values()):
+        if calls and target.origin not in in_agents and all(s is State.SET for s in calls.values()):
             continue
         if state is State.UNKNOWN:
             reason = _VIA_KWARGS if direct is State.UNKNOWN else _VIA_EXTRAS
             unchecked.append(Unchecked(3, target.module.rel, target.origin.lineno, reason))
             continue
-        if calls and all(s in (State.SET, State.UNKNOWN) for s in calls.values()):
+        if calls and target.origin not in in_agents and all(s in (State.SET, State.UNKNOWN) for s in calls.values()):
             unchecked += [Unchecked(3, c.module.rel, c.node.lineno, reasons[c]) for c in hidden]
             continue
         manual = _why_unsure(target)
@@ -1175,7 +1209,12 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         elif any(c.streaming for c in calls):
             manual = "this model's answers are streamed, so it is left for you to change"
         missing = [c for c, s in calls.items() if s is State.MISSING]
-        sometimes = not option.certain or bool(missing) and not any(limits[c].certain for c in missing)
+        # If nothing sets a limit, it does not matter which of the calls really use this model.
+        mixed = len(missing) < len(calls)
+        used = [limits[c].certain and not (mixed and c in values.passed.unsure) for c in missing]
+        if target.origin in in_agents:
+            used.append(in_agents[target.origin] or not mixed)
+        sometimes = not option.certain or bool(used) and not any(used)
         add(target.module, target.origin, "max_tokens", CHAT_TOKENS,
             replace(option, state=state), not target.certain or sometimes, manual)
     return findings, unchecked
@@ -1537,7 +1576,7 @@ def _run_by_executor(project: Project) -> set[ast.Call]:
 def check_step_limits(project: Project, values: Values) -> list[Finding]:
     findings = []
     graphs = Graphs(project)
-    users = _calls_by_origin(project)
+    users = _calls_by_origin(project.calls)
     stepped = _run_by_executor(project)
     for agent in project.agents:
         assert agent.origin is not None and agent.module is not None

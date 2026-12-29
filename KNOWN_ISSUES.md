@@ -3,7 +3,7 @@
 Last updated 30 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 667 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
+the tidy app), and all 688 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
 the version of 25 December 2026. It has not been run on this version.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -90,6 +90,25 @@ AI calls:
   another provider's model, is listed as "could not be traced" even if it is created in plain sight.
 - If one variable holds a supported model and later another provider's, every call made on it is
   listed as using an unsupported class, including those before the change.
+
+Clients and models passed as parameters:
+
+- They are followed only to rules 1 and 3. Error handling and logging are judged as before, and `fix`
+  does not add logging to such a call.
+- They are listed as "could not be checked" if a caller is out of sight, or if the function is
+  decorated, shares its name with another, or is handed to other code, as in
+  `Thread(target=ask, args=(client,))`. The same goes for a parameter that is given another value, as
+  in `client = client or OpenAI()`, a setting changed on it, as in `client.timeout = 20`, a data class
+  field, a class with subclasses, and an attribute read from outside its class, as in
+  `service.client`.
+- All calls of a project function are taken to be in the project, as for `**` arguments below.
+- A LangChain model is followed into an agent, or into a parameter with a LangChain type. Without a
+  type, a call such as `llm.invoke(q)` stays "could not be checked". So does an agent whose model is
+  passed in with options added, as in `make(model.bind(max_tokens=500))`.
+- Streamlit's `session_state` is followed by key, with every value the project gives that key. It is
+  not followed at all if it is given another name or passed to a function, or if a key is worked out
+  in any way other than a loop over a dictionary that the project writes out and does not import from
+  another file. If every client kept under a key has a timeout, nothing is listed.
 
 Options passed as `**` arguments:
 
