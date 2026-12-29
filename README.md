@@ -127,8 +127,9 @@ model itself, or on a `prompt | model` chain, is only listed. Rule 7 counts thei
 
 ### Could not be checked
 
-Sometimes a setting is out of sight: the client is passed in as a parameter, comes from another
-package, or gets its options through `**options` that cannot be followed. A dictionary is followed if
+Sometimes a setting is out of sight: the client comes from another package, is passed in as a
+parameter by a caller that cannot be seen, or gets its options through `**options` that cannot be
+followed. A dictionary is followed if
 it is made in the same function, returned by a project function, or passed in by callers that can all
 be seen, and nothing may change it out of sight. If only some ways through the code set an option, the
 finding is marked "possible". Sometimes a whole AI call cannot be followed, so
@@ -220,10 +221,13 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   mentioned. The report also lists files that import a supported library but show no call that could
   be followed. A file that only names a client as a type counts if it is an Anthropic client and the
   file passes it somewhere that cannot be followed.
-- Clients passed in as parameters are listed as "could not be checked", even if the code that
-  supplies them is in the same project. So are `**options` that cannot be followed, such as a global
-  or `self.options` dictionary. A call that takes them may also turn streaming on without this being
-  seen.
+- Clients passed in as parameters, and models passed to agents, are checked where they are created,
+  but only if every caller can be followed. Otherwise they are listed as "could not be checked". If
+  callers pass different clients, or the client is kept in Streamlit's `session_state`, a missing
+  timeout is marked "possible". A LangChain model that is passed in and run directly, as in
+  `llm.invoke(q)`, is followed only if the parameter has a type such as `ChatOpenAI`.
+- `**options` that cannot be followed, such as a global or `self.options` dictionary, are listed as
+  "could not be checked". A call that takes them may also turn streaming on without this being seen.
 - Error handling is traced through callers, and for coroutines, tasks and LangChain streams to the
   place where they are awaited or read. A method call counts only if the object can be traced to its
   class. Otherwise the finding is marked "possible". A decorator is seen through only if the project
@@ -249,8 +253,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   streams to where they are awaited or read.
 - `other_libraries.py` finds AI calls made through libraries that are not supported.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
-  settings, `deadlines.py` for limits set around a call, `loops.py` for hand-written agent loops and
-  `graphs.py` for LangGraph graphs.
+  settings, `passed.py` for clients passed as parameters, `deadlines.py` for limits set around a
+  call, `loops.py` for hand-written agent loops and `graphs.py` for LangGraph graphs.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.

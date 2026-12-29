@@ -1543,7 +1543,7 @@ class Project:
         calls = [call for _, call in self.callers.get(name, ())]
         if makes:  # with cls(...) or type(self)(...)
             family = self._family(owner)
-            calls += [call for near, call in self._self_made if _class_around(near, call) in family]
+            calls += [call for near, call in self._self_made if class_around(near, call) in family]
         positional = [*spec.posonlyargs, *spec.args]
         place = positional.index(parameter) - in_class if parameter in positional else None
 
@@ -1679,7 +1679,7 @@ class Project:
         unclear = False
         for made in _reach({owner}, self._below):
             unclear = unclear or made.name in self._passed_on
-            calls = [*self.callers.get(made.name, ()), *(c for c in self._self_made if _class_around(*c) is made)]
+            calls = [*self.callers.get(made.name, ()), *(c for c in self._self_made if class_around(*c) is made)]
             for near, call in calls:
                 value = keyword(call, name)
                 rivals += [(near, value)] if value is not None and not is_none(value) else []
@@ -2189,7 +2189,7 @@ class Project:
         if home.qualname(receiver) == "openai" and home.binding(receiver) is None:
             target = Target("sdk", "openai", False, module=home)
             return kind, target if sure else _doubted(target)
-        sdk = _sdk_of(kind)
+        sdk = sdk_of(kind)
         target = self.resolve(home, receiver, sdk)
         if target and target.api == "sdk":
             target = replace(target, certain=target.certain and home is module)
@@ -2211,14 +2211,14 @@ class Project:
     def _may_be_sdk(self, module: Module, node: ast.Call, func: ast.Attribute) -> bool:
         """Whether a call such as `x.responses.create(**options)` may be to an SDK that this file does not import."""
         found = self._sdk_api(module, func)
-        if found is None or not self.uses_sdk[_sdk_of(found[0])]:
+        if found is None or not self.uses_sdk[sdk_of(found[0])]:
             return False
         kind, home, receiver, _ = found
         # Arguments alone say little here, because a database row can have a prompt or an input too.
         likely = _describes_ai_call(_visible_arguments(module, node)) or (
             _names_a_client(home, receiver) and _may_ask_a_model(module, node, func.attr, kind)
         )
-        return likely and not self._from_another_library(home, receiver, _sdk_of(kind))
+        return likely and not self._from_another_library(home, receiver, sdk_of(kind))
 
     def _only_value(self, module: Module, expr: ast.AST) -> tuple[Module, ast.Attribute, bool] | None:
         """What a name stands for, if it is given an attribute such as `client.chat.completions` in one place.
@@ -2227,7 +2227,7 @@ class Project:
         """
         binding, sure = module.binding(expr), True
         inherited = _follows_super(expr)
-        owner = _class_around(module, expr) if inherited else module.owner(expr)
+        owner = class_around(module, expr) if inherited else module.owner(expr)
         if owner is not None:
             holders = [owner]
             if binding is None:
@@ -2543,7 +2543,7 @@ class Project:
 
         The list is empty for a class that only stores what it is given, and None means other code.
         """
-        owner = _class_around(module, func) if _follows_super(func) else module.owner(func)
+        owner = class_around(module, func) if _follows_super(func) else module.owner(func)
         if owner is not None:
             line = self._line(owner) - ({owner} if _follows_super(func) else set())
             methods = [(self.classes[c], m, True) for c in line if (m := method_of(c, func.attr)) is not None]
@@ -2683,7 +2683,7 @@ def _imports_langchain(module: Module) -> bool:
 _SDK_PACKAGES = {"openai": ("openai", "groq"), "anthropic": ("anthropic",)}
 
 
-def _sdk_of(kind: str) -> str:
+def sdk_of(kind: str) -> str:
     return "anthropic" if kind in ANTHROPIC_KINDS else "openai"
 
 
@@ -2904,7 +2904,7 @@ def _is_private(name: str) -> bool:
     return name.startswith("__") and not name.endswith("__")
 
 
-def _class_around(module: Module, node: ast.AST) -> ast.ClassDef | None:
+def class_around(module: Module, node: ast.AST) -> ast.ClassDef | None:
     return next((s for s in module.enclosing(node) if isinstance(s, ast.ClassDef)), None)
 
 
@@ -2915,7 +2915,7 @@ def _around_self(module: Module, expr: ast.AST) -> ast.ClassDef | None:
     elif isinstance(expr, ast.Attribute) and expr.attr == "__class__":
         expr = expr.value
     is_self = isinstance(expr, ast.Name) and expr.id in ("self", "cls")
-    return _class_around(module, expr) if is_self else None
+    return class_around(module, expr) if is_self else None
 
 
 def _follows_super(expr: ast.AST) -> bool:

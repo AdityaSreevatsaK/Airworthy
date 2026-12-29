@@ -15,6 +15,7 @@ from .analysis import (
     method_of, setting,
 )
 from .dictionaries import ABSENT, UNSEEN, Dictionaries
+from .passed import Passed
 
 # Names or assignments followed for one option before the rest are treated as out of sight.
 _MAX_STEPS = 200
@@ -80,6 +81,7 @@ class Values:
     def __init__(self, project: Project):
         self.project = project
         self.dictionaries = Dictionaries(self)
+        self.passed = Passed(self)
         self._states: dict[tuple, Option] = {}
         self._callbacks: dict[Module, set[tuple[ast.AST | None, str]]] = {}
         self._module_options: dict[str, list[Assigned]] | None = None
@@ -294,7 +296,12 @@ class Values:
         # `other.get(...)` may be a different function that happens to have the same name.
         if calls is None or not calls.known or calls.possible:
             return None
-        return [(m, c, int(in_class)) for m, c in calls.known]
+        return [(m, c, int(in_class and not self._on_the_class(m, c))) for m, c in calls.known]
+
+    def _on_the_class(self, module: Module, call: ast.Call) -> bool:
+        """Whether a method is called as `Service.ask(service, x)`, with the object as the first argument."""
+        holder = getattr(call.func, "value", None)
+        return holder is not None and (getattr(holder, "id", "") == "cls" or self._own_class(module, holder) is not None)
 
     def calls_of(self, function: ast.AST, decorated: bool = False) -> Calls | None:
         """The calls of a project function, or None if another has the same name.
@@ -612,7 +619,7 @@ class Values:
             self._changes = {}
             for module in self.project.app_modules:
                 for node in module.nodes:
-                    if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr in _CHANGEABLE:
+                    if self.is_setting_change(node):
                         place = module, node, getattr(module.parents[node], "value", None)
                         owners = {o.origin: o for o in self.project.resolve_any(module, node.value)}
                         for origin, owner in owners.items():
@@ -621,6 +628,10 @@ class Values:
         found = self._changes.get(target.origin, []) if target.origin is not None else []
         # A copy made by with_options has its own settings, so a change to it does not reach the original.
         return [p for layers, p in found if p[1].attr == name and target.layers[:len(layers)] == layers]
+
+    @staticmethod
+    def is_setting_change(node: ast.AST) -> bool:
+        return isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr in _CHANGEABLE
 
     def later_option(
         self, target: Target, name: str, call: AICall | None = None,
