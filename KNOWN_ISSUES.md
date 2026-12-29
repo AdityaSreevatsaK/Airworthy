@@ -3,7 +3,7 @@
 Last updated 29 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 639 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
+the tidy app), and all 649 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
 the version of 25 December 2026. It has not been run on this version.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -48,6 +48,8 @@ Check any output before you share it. These can still be shown:
 
 AI calls:
 
+- The OpenAI interface from before version 1, such as `openai.ChatCompletion.create`, is not
+  checked. Each call is listed as "could not be checked", even if its settings are written in place.
 - Calls through unsupported libraries are listed as "could not be checked" only for `litellm`,
   `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock through
   `boto3`. Other libraries are not mentioned.
@@ -102,7 +104,9 @@ Rules:
   generator expression in any decorated function, even one that is used up before the function ends.
   Errors handled inside the nodes of a LangGraph graph are not credited to `graph.invoke(...)`, so
   that call is still reported. An AI call in a node stays "possible" even if errors are caught where
-  the graph is run.
+  the graph is run. A call to a method that a subclass overrides, as in `Scripted().chat()`, counts
+  as a caller of the base class's method, so the finding can stay "possible" although every real
+  caller catches the error.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
   `logger.warn(...)` does not count. Logging inside the nodes of a LangGraph graph is not credited
   to `graph.invoke(...)`, so that call is still reported. Tracing that is switched on once for a
@@ -120,7 +124,13 @@ Rules:
 - **Model names (7):** a name passed as an argument to the project's own functions is not followed.
   For models of other providers, only names given as `model`, `model_name` or `model_id` count.
   Names inside the requests of an Anthropic message batch do not.
-- **Agent loops (8):** functions that call themselves are not checked. For LangGraph graphs:
+- **Agent loops (8):** functions that call themselves are not checked. A loop is not looked at if it
+  runs the model through a chain or object that cannot be followed, as with
+  `self.runnable.invoke(state)` on a value passed in; the call is listed as "could not be checked".
+  A wait at prompt_toolkit's `session.prompt()` is seen only if the code makes the `PromptSession` or
+  annotates the session as one. Otherwise the chat loop is reported as "possible". A retry in
+  `while answer is None:` counts as ending on success only if the value is plainly not `None`, such
+  as the result of `.strip()`. For LangGraph graphs:
   - One that cannot loop is still reported, as "possible", if something the check needs is not written
     in place. Common cases are destinations kept in a constant or worked out, a graph that is built in
     one chain, kept on `self` or returned by a function before it is compiled, methods or chains used
@@ -130,12 +140,14 @@ Rules:
     graph and sends the outer graph elsewhere, or if such a package puts a `Send` in the state for a
     path function to return. It is also missed if another file replaces a node with `setattr`.
 - **Personal data (9):** streamed chunks, printed answers and text rewritten by another function are
-  not followed.
+  not followed. A prompt logged in a module that makes no AI call itself, or printed through the
+  project's own helper, such as `print_log(prompt)`, is missed.
 - **Answer tests (10):** tests that go through a web endpoint are not recognised, so the finding
   stays, marked "possible". Tests are matched to the project's AI functions by name alone. If one is
   called `generate`, a test that checks another `generate`, such as a method of an unrelated object
   or another function in the project, counts too, and the finding is missed. So does a test of a mock
-  set up only through text, as in `provider="mock"`. If no AI call in the project could be followed,
+  set up only through text, as in `provider="mock"`, or of a hand-written test double whose name has
+  no "fake", "mock" or "stub", such as `ScriptedClient`. If no AI call in the project could be followed,
   this rule is skipped. The HTML report then marks it "Not checked", but the terminal summary does
   not mention it.
 

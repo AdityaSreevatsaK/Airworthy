@@ -96,7 +96,8 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
 - **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
   is reported but not shown.
 - **Rule 8:** Anthropic's tool runner needs `max_iterations`, because the library sets no limit. If
-  the code that reads it may stop it, for example with `break`, the finding is "possible".
+  the code that reads it may stop it, for example with `break`, the finding is "possible". In a
+  hand-written loop, a pause does not count as an end if only failed attempts lead to another turn.
 - **Rule 8, graphs:** a LangGraph graph is reported, as "possible", unless it can be seen that it
   never leads back to an earlier node. For that, all of these have to hold:
   - the graph is built in one function or file, which only adds to it and compiles it
