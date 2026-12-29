@@ -49,8 +49,12 @@ _NESTED = (*FUNCTIONS, ast.ClassDef, ast.Lambda)
 _MAX_DEPTH = 20  # how far into one comparison to look
 
 # Something certain to have happened: ("wait",), ("sleep",), ("moved", counter) or ("checked", counters).
+# ("done",) means the loop's own `x is None` can no longer hold, and ("failed",) that an error was caught.
 Events = frozenset
 _NONE: Events = frozenset()
+_DONE, _FAILED = ("done",), ("failed",)
+# Methods of a str that always give back something other than None.
+_TEXT_METHODS = {"strip", "lstrip", "rstrip", "lower", "upper", "format", "replace"}
 
 
 Loop = ast.While | ast.For
@@ -132,16 +136,19 @@ class _Loop:
         self.test = loop_test(loop)
         self.flags = {_key(n) for n in ast.walk(self.test)} - {None}
         self.brings = self._new_questions(asks)
+        self.done = self._answered()
 
     def judge(self, uses_tools: bool) -> Ends:
         end, again, _ = self._paths(self.loop.body, inner=False)
-        turns = [e for e in (end, *again) if e is not None]
+        turns = [e for e in (end, *again) if e is not None and _DONE not in e]
         if not turns:
             return Ends.YES  # every path leaves on the first turn
         always = self._events(self.test) | self._checks(self.test, False) | frozenset.intersection(*turns)
         if isinstance(self.loop, ast.For):
             always |= self._events(self.loop.target)
-        if ("wait",) in always or ("sleep",) in always and not uses_tools:
+        # A pause between attempts is no limit: if only failures go round, they can go round for ever.
+        retrying = all(_FAILED in turn for turn in turns)
+        if ("wait",) in always or ("sleep",) in always and not uses_tools and not retrying:
             return Ends.YES
         checks = [e[1] for e in always if e[0] == "checked"]
         if any(all(c == _CLOCK or ("moved", c) in always for c in counters) for counters in checks):
@@ -168,6 +175,90 @@ class _Loop:
                 ):
                     return True
         return False
+
+    def _runs_out(self, call: ast.Call) -> str:
+        """The size of a collection, if this call takes from it on each retry and fails once it is empty.
+
+        As in `except RateLimitError: messages.pop(1)`. The failure has to leave the loop.
+        """
+        if attr_name(call) not in ("pop", "popleft") or not isinstance(call.func, ast.Attribute) or len(call.args) > 1:
+            return ""  # `pop(key, default)` never fails
+        key = _key(call.func.value)
+        if key is None or call.keywords or self.moves.get(_size(key)) != {-1}:
+            return ""
+        child, handled = call, False
+        for parent in self.module.ancestors(call):
+            if parent is self.loop:
+                return _size(key) if handled else ""
+            if isinstance(parent, _TRIES) and child in parent.body:
+                return ""  # the failure may be caught, and the loop go on
+            if isinstance(parent, (ast.With, ast.AsyncWith)):
+                return ""
+            handled = handled or isinstance(parent, ast.ExceptHandler)
+            child = parent
+        return ""
+
+    # -- loops that run until there is a value ---------------------------------------
+
+    def _answered(self) -> set[ast.AST]:
+        """In `while x is None`, the assignments after which x certainly holds something."""
+        test = self.test
+        if not (
+            isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Is) and len(test.ops) == 1
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None
+        ):
+            return set()
+        if not isinstance(test.left, ast.Name):
+            return set()
+        given = []
+        for node in self.nodes:
+            if isinstance(node, ast.Name) and node.id == test.left.id and isinstance(node.ctx, ast.Store):
+                statement = self.module.parents[node]
+                if isinstance(statement, ast.Assign) and node in statement.targets:
+                    given.append(statement)
+                elif not isinstance(statement, ast.AugAssign):
+                    return set()  # such as unpacking, which can give it None
+        filled = {n for n in given if self._never_none(self.module, n.value, 0)}
+        last_unsure = max((n.lineno for n in given if n not in filled), default=0)
+        return {n for n in filled if n.lineno > last_unsure}
+
+    def _never_none(self, module: Module, value: ast.AST, depth: int) -> bool:
+        """Whether an expression certainly gives something other than None, if it gives anything."""
+        if isinstance(value, ast.Constant):
+            return value.value is not None
+        if isinstance(value, (ast.JoinedStr, ast.List, ast.Dict, ast.Tuple, ast.ListComp, ast.DictComp)):
+            return True
+        if not isinstance(value, ast.Call) or depth > 2:
+            return False
+        if isinstance(value.func, ast.Attribute):
+            name, text = value.func.attr, value.func.value
+            if name in _TEXT_METHODS or name == "join" and isinstance(text, ast.Constant):  # not `thread.join()`
+                return True
+        method = module.method(value.func)
+        found = (module, method) if method is not None else self.project.find_function(module, value.func)
+        if found is None:
+            return False
+        module, function = found
+        if function.decorator_list or not isinstance(function, ast.FunctionDef):
+            return False
+        nodes = [n for statement in function.body for n in _walk(statement)]
+        returns = [n for n in nodes if isinstance(n, ast.Return)]
+        if not isinstance(function.body[-1], ast.Return) or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in nodes):
+            return False
+        for node in returns:
+            result = node.value
+            if isinstance(result, ast.Name):  # given by the last statement that assigns it, outside any block
+                assigned = [
+                    n for n in nodes
+                    if isinstance(n, ast.Name) and n.id == result.id and isinstance(n.ctx, ast.Store)
+                ]
+                last = module.parents[max(assigned, key=lambda n: n.lineno)] if assigned else None
+                if not (isinstance(last, ast.Assign) and last in function.body):
+                    return False
+                result = last.value
+            if result is None or not self._never_none(module, result, depth + 1):
+                return False
+        return True
 
     # -- what changes in the loop ---------------------------------------------------
 
@@ -208,6 +299,8 @@ class _Loop:
                 return self._note_step(node, key, value.op, value.left)
         if isinstance(value, ast.List) and any(isinstance(e, ast.Starred) and _key(e.value) == key for e in value.elts):
             return self._move(node, _size(key), 1)
+        if _drops_items(key, value):  # history = history[1:]
+            return self._move(node, _size(key), -1)
         if isinstance(value, ast.Call) and any(_key(a) == key for a in value.args):
             self.rebuilt.add(key)
         self._reset(key)
@@ -363,6 +456,10 @@ class _Loop:
         found = set()
         for part in _walk(node):
             found |= {("moved", key) for key in self.moved_at.get(part, ())}
+            if part in self.done:
+                found.add(_DONE)
+            if isinstance(part, ast.Call) and (emptied := self._runs_out(part)):
+                found.add(("checked", frozenset({emptied})))
             if isinstance(part, ast.Call):
                 if part in self.brings:
                     found.add(("question",))
@@ -404,7 +501,9 @@ class _Loop:
                 end, turns, reached = self._paths(statement.body, inner=True)
                 done = [e for e in (end, *turns) if e is not None]
                 # Taken to run at least once: usually it is given work by the answer.
-                ends, more = [self._events(header) | (frozenset.intersection(*done) if done else reached)], []
+                # What holds only for its own turns says nothing about another turn of this loop.
+                inside = (frozenset.intersection(*done) if done else reached) - {_DONE, _FAILED}
+                ends, more = [self._events(header) | inside], []
             elif isinstance(statement, _NESTED):
                 continue
             else:
@@ -413,7 +512,8 @@ class _Loop:
             going_on = [e for e in ends if e is not None]
             if not going_on:
                 return None, again, now
-            now |= frozenset.intersection(*going_on)
+            # A path on which the loop's condition can no longer hold puts no doubt on the ones that go round.
+            now |= frozenset.intersection(*([e for e in going_on if _DONE not in e] or going_on))
         return now, again, now
 
     def _branches(self, statement: ast.If, inner: bool) -> tuple[list[Events | None], list[Events]]:
@@ -441,10 +541,11 @@ class _Loop:
             after, more, _ = self._paths(statement.orelse, inner)
             ends = [end | after if after is not None else None]
             again += [end | m for m in more]
+        caught = reached - {_DONE} | {_FAILED}  # the error may have come before anything was assigned
         for handler in statement.handlers:
             after, more, _ = self._paths(handler.body, inner)
-            ends.append(reached | after if after is not None else None)
-            again += [reached | m for m in more]
+            ends.append(caught | after if after is not None else None)
+            again += [caught | m for m in more]
         last, more, _ = self._paths(statement.finalbody, inner)
         if last is None:
             return [None], again + more
@@ -570,6 +671,21 @@ class _Loop:
         return any(isinstance(n, ast.Call) and _waits_here(module, n) for s in function.body for n in _walk(s))
 
 
+def _drops_items(key: str, value: ast.AST) -> bool:
+    """Whether `key = value` cuts items off one end, as in `key[1:]` or `key[:-1]`."""
+    if not (isinstance(value, ast.Subscript) and _key(value.value) == key and isinstance(value.slice, ast.Slice)):
+        return False
+    lower, upper, step = value.slice.lower, value.slice.upper, value.slice.step
+    if step is not None or (lower is None) == (upper is None):
+        return False
+    bound = lower if upper is None else upper
+    if upper is not None:  # `key[:-1]` drops the last, but `key[:10]` drops nothing from a short list
+        if not (isinstance(bound, ast.UnaryOp) and isinstance(bound.op, ast.USub)):
+            return False
+        bound = bound.operand
+    return isinstance(bound, ast.Constant) and type(bound.value) is int and bound.value > 0
+
+
 def _is_exit(statement: ast.stmt) -> bool:
     return (
         isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
@@ -583,7 +699,11 @@ def _waits_here(module: Module, call: ast.Call) -> bool:
         return True
     if name in ("prompt", "prompt_async") and isinstance(call.func, ast.Attribute):
         made = [call.func.value, *module.lookup(call.func.value)]
-        return any(isinstance(v, ast.Call) and attr_name(v) in _PROMPT_SESSIONS for v in made)
+        return any(
+            isinstance(v, ast.Call) and attr_name(v) in _PROMPT_SESSIONS
+            or v in module.annotations and _type_name(v) in _PROMPT_SESSIONS
+            for v in made
+        )
     if name != "get" or not isinstance(call.func, ast.Attribute):
         return False
     # A queue. `settings.get("x")` is something else, and `get(block=False)` does not wait.
@@ -598,7 +718,12 @@ def _waits_here(module: Module, call: ast.Call) -> bool:
     return any(_makes_queue(value) for value in module.lookup(base))
 
 
+def _type_name(value: ast.AST) -> str:
+    """The last name of what a call makes or an annotation names, as in `asyncio.Queue[str]`."""
+    named = value.func if isinstance(value, ast.Call) else value.value if isinstance(value, ast.Subscript) else value
+    return (_key(named) or "").rpartition(".")[2]
+
+
 def _makes_queue(value: ast.AST) -> bool:
     """Whether a value, or the annotation of a parameter, is a queue."""
-    named = value.func if isinstance(value, ast.Call) else value.value if isinstance(value, ast.Subscript) else value
-    return (_key(named) or "").endswith("Queue")
+    return _type_name(value).endswith("Queue")

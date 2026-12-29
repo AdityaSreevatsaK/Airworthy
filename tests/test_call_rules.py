@@ -183,11 +183,45 @@ def judge(folder, rule, code):
     while True:
         TURN
         time.sleep(1)
+#: ok retry that drops a message until none is left
+    answer = None
+    while answer is None:
+        try:
+            answer = (ASK).choices[0].message.content
+            answer = answer.strip()
+        except openai.BadRequestError:
+            if len(q) == 0: raise
+            q = q[1:]
+#: ok retry that takes a message until the list is empty
+    while True:
+        try:
+            return ASK
+        except openai.RateLimitError:
+            q.pop(1)
+            time.sleep(1)
+#: ok waits at a prompt session passed in
+    session: PromptSession = t['session']
+    while True:
+        session.prompt()
+        TURN
+#: possible retries for ever with a pause
+    while True:
+        try:
+            return ASK
+        except openai.OpenAIError:
+            time.sleep(10)
 """))
 def test_agent_loops(tmp_path, expected, code):
     helper = "def read_question():\n    return input('> ')\n"
     code = code.replace("        r = ASK", "        r = " + ASK)
     assert judge(tmp_path, 8, f"{SAFE}{helper}async def run(self, q, t, sock):\n{code}") == expected
+
+
+def test_a_recursive_function_is_followed_although_another_file_has_one_like_it(tmp_path):
+    walk = "def walk(q):\n    for part in q:\n        if part: walk(part)\n        else: f(part)\n"
+    guarded = f"{walk}try: walk(1)\nexcept Exception: print('sorry')\n"
+    (tmp_path / "other.py").write_text("from app import f\n" + guarded, encoding="utf-8")
+    assert judge(tmp_path, 2, f"{SAFE}def f(q): return {ASK}\n{guarded}") == "ok"
 
 
 @pytest.mark.parametrize("expected, code", cases("""
@@ -273,6 +307,12 @@ client = OpenAI(timeout=settings.limit)
 def f(q): return ASK
 #: certain httpx.Timeout(None)
 client = OpenAI(timeout=httpx.Timeout(None, connect=5))
+def f(q): return ASK
+#: certain an httpx client without a timeout leaves the SDK's own
+client = OpenAI(http_client=httpx.Client())
+def f(q): return ASK
+#: ok an httpx client with a timeout
+client = OpenAI(http_client=httpx.Client(timeout=20))
 def f(q): return ASK
 #: ok only connecting is unlimited
 client = OpenAI(timeout=httpx.Timeout(20, connect=None))
@@ -433,6 +473,21 @@ def f(q):
     except Exception: raise
 try: f(1)
 except Exception: print('sorry')
+#: ok a function that calls itself and whose outer caller catches
+def f(q): return ASK
+def walk(q):
+    for part in q:
+        if part: walk(part)
+        else: f(part)
+try: walk(1)
+except Exception: print('sorry')
+#: certain a function that calls itself and whose outer caller does not
+def f(q): return ASK
+def walk(q):
+    for part in q:
+        if part: walk(part)
+        else: f(part)
+walk(1)
 #: ok logged and left to a caller out of sight
 def f(q):
     try: return ASK
