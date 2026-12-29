@@ -1,9 +1,9 @@
 # Known issues and status
 
-Last updated 29 December 2026.
+Last updated 30 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 649 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
+the tidy app), and all 667 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
 the version of 25 December 2026. It has not been run on this version.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
@@ -90,6 +90,17 @@ AI calls:
   another provider's model, is listed as "could not be traced" even if it is created in plain sight.
 - If one variable holds a supported model and later another provider's, every call made on it is
   listed as using an unsupported class, including those before the change.
+
+Options passed as `**` arguments:
+
+- A dictionary is not followed, and the setting is listed as "could not be checked", if it is kept
+  on `self`, in a class or at module level, has computed keys or entries that cannot be seen, is
+  given another name, or is handed to other code. So is one built by a decorated or overridden
+  method, or by a method of a base class or another object.
+- All calls of a project function are taken to be in the project. A caller outside it, such as a
+  framework or a program that imports it, is not seen.
+- Conditions are not compared. An option set and used under the same `if` is still "possible".
+- A dictionary that sets `extra_body` or `model_kwargs` leaves the answer length limit unchecked.
 
 Rules:
 

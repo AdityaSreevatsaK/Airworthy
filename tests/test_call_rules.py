@@ -821,3 +821,102 @@ def test_a_loop_is_named_only_if_the_graph_has_it_when_compiled(tmp_path):
     assert re.search(r"lead back .*\((ask -> other -> ask|other -> ask -> other)\)", found.message)
     [found] = judge_graph(tmp_path, "g.add_node('other', other).add_edge('ask', 'other')\n" + BUILD + back)
     assert "lead back" not in found.message
+
+
+# Calls that get their options from a dictionary the project builds. The client sets no limit itself.
+BUILT = "client = OpenAI()\n"
+SEND = "client.chat.completions.create(**d)"
+
+
+@pytest.mark.parametrize("expected, code", cases("""
+#: certain made and filled in the same function
+def f(q):
+    d = dict(model='m')
+    d['messages'] = q
+    SEND
+#: ok set in a nested dictionary
+def f(q):
+    base = {'timeout': 5}
+    d = {'model': 'm', **base}
+    SEND
+#: possible set under a condition
+def f(q):
+    d = {}
+    if q: d['timeout'] = 5
+    SEND
+#: possible removed on one path
+def f(q):
+    d = {'timeout': 5}
+    if q: d.pop('timeout')
+    SEND
+#: certain set after the call
+def f(q):
+    d = {}
+    SEND
+    d['timeout'] = 5
+#: certain returned by a method
+class A:
+    def options(self, q): return {'model': 'm', 'messages': q}
+    def f(self, q): return client.chat.completions.create(**self.options(q))
+#: certain passed in by every caller
+def send(d): SEND
+class A:
+    def options(self): return {'model': 'm'}
+    def f(self): return send(self.options())
+#: unchecked a caller passes something unknown
+def send(d): SEND
+def f(q): send(q)
+#: unchecked computed key
+def f(q):
+    d = {}
+    d[q] = 5
+    SEND
+#: unchecked updated from out of sight
+def f(q):
+    d = {}
+    d.update(q)
+    SEND
+#: unchecked another name for it
+def f(q):
+    d = {}
+    e = d
+    e['timeout'] = 5
+    SEND
+#: unchecked handed to other code
+def f(q):
+    d = {}
+    fill(d)
+    SEND
+#: unchecked changed by a function inside
+def f(q):
+    d = {}
+    def limit(): d['timeout'] = 5
+    limit()
+    SEND
+#: unchecked kept on self
+class A:
+    def f(self, q):
+        d = {}
+        self.options = d
+        self.prepare()
+        SEND
+#: unchecked method replaced by a subclass
+class A:
+    def options(self): return {}
+    def f(self): return client.chat.completions.create(**self.options())
+class B(A):
+    def options(self): return {'timeout': 5}
+#: unchecked decorated method
+class A:
+    @adds_limits
+    def options(self): return {}
+    def f(self): return client.chat.completions.create(**self.options())
+#: unchecked may return something stored
+class A:
+    def options(self):
+        if self.ready: return self.saved
+        return {}
+    def f(self): return client.chat.completions.create(**self.options())
+"""))
+def test_option_dictionaries(tmp_path, expected, code):
+    assert judge(tmp_path, 1, HEAD + BUILT + code.replace("SEND", SEND)) == expected

@@ -128,7 +128,10 @@ model itself, or on a `prompt | model` chain, is only listed. Rule 7 counts thei
 ### Could not be checked
 
 Sometimes a setting is out of sight: the client is passed in as a parameter, comes from another
-package, or gets its options through `**options`. Sometimes a whole AI call cannot be followed, so
+package, or gets its options through `**options` that cannot be followed. A dictionary is followed if
+it is made in the same function, returned by a project function, or passed in by callers that can all
+be seen, and nothing may change it out of sight. If only some ways through the code set an option, the
+finding is marked "possible". Sometimes a whole AI call cannot be followed, so
 its error handling and logging are out of sight too. Airworthy does not call that a gap, because the
 safeguard may well be there. It lists each one under "Could not be checked" in both reports, and
 limits the grade to B, because it is not a clean result either. A client created in another file of
@@ -217,9 +220,10 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   mentioned. The report also lists files that import a supported library but show no call that could
   be followed. A file that only names a client as a type counts if it is an Anthropic client and the
   file passes it somewhere that cannot be followed.
-- `**options` and clients passed in as parameters are listed as "could not be checked", even if the
-  code that supplies them is in the same project. A call that takes `**options` may also turn
-  streaming on without this being seen.
+- Clients passed in as parameters are listed as "could not be checked", even if the code that
+  supplies them is in the same project. So are `**options` that cannot be followed, such as a global
+  or `self.options` dictionary. A call that takes them may also turn streaming on without this being
+  seen.
 - Error handling is traced through callers, and for coroutines, tasks and LangChain streams to the
   place where they are awaited or read. A method call counts only if the object can be traced to its
   class. Otherwise the finding is marked "possible". A decorator is seen through only if the project

@@ -14,6 +14,7 @@ from .analysis import (
     AICall, Binding, FUNCTIONS, Module, Project, SERVER_OPTIONS, State, Target, attr_name, given, is_none, keyword,
     method_of, setting,
 )
+from .dictionaries import ABSENT, UNSEEN, Dictionaries
 
 # Names or assignments followed for one option before the rest are treated as out of sight.
 _MAX_STEPS = 200
@@ -78,6 +79,7 @@ class Values:
 
     def __init__(self, project: Project):
         self.project = project
+        self.dictionaries = Dictionaries(self)
         self._states: dict[tuple, Option] = {}
         self._callbacks: dict[Module, set[tuple[ast.AST | None, str]]] = {}
         self._module_options: dict[str, list[Assigned]] | None = None
@@ -92,9 +94,43 @@ class Values:
     def option(self, module: Module, call: ast.Call, names: tuple[str, ...], timeout: bool = False) -> Option:
         """An option on one call. `module` is where the call most likely is."""
         value = given(call, names)
-        if value is None:
-            return Option(setting(call, names))
-        return self.state(self.home(module, call), value, timeout)
+        if value is not None:
+            return self.state(self.home(module, call), value, timeout)
+        if any(k.arg is None for k in call.keywords):
+            return self._from_dictionaries(module, call, names, timeout)
+        return Option(setting(call, names))
+
+    def in_dictionaries(self, module: Module, call: ast.Call, names: tuple[str, ...]) -> list[tuple]:
+        """What the ** arguments of a call may hold for these names. See dictionaries.py."""
+        return self.dictionaries.of_call(self.home(module, call), call, names)
+
+    def may_hold(self, module: Module, call: ast.Call, names: tuple[str, ...]) -> bool:
+        """Whether a ** argument of a call may hold one of these names, so that adding it could clash."""
+        return any(any(slot is not ABSENT for slot in found) for found in self.in_dictionaries(module, call, names))
+
+    def _from_dictionaries(self, module: Module, call: ast.Call, names: tuple[str, ...], timeout: bool) -> Option:
+        """An option that only a ** argument can give. It is certain only if every possibility agrees."""
+        found = [self._in_one(slots, timeout) for slots in self.in_dictionaries(module, call, names)]
+        if any(option.state is State.UNKNOWN for option in found):
+            return _UNKNOWN
+        states = {option.state for option in found}
+        none = [option for option in found if option.state is State.NONE]
+        if none:
+            certain = len(none) == len(found) and all(option.certain for option in none)
+            return Option(State.NONE, certain, literal=False, shown=none[0].shown)
+        if State.MISSING in states:
+            return Option(State.MISSING, certain=states == {State.MISSING})
+        return _SET
+
+    def _in_one(self, slots: tuple, timeout: bool) -> Option:
+        """What one possible dictionary says. As with keywords, a value that is not None comes first."""
+        judged = [self.state(*slot, timeout) for slot in slots if slot not in (ABSENT, UNSEEN)]
+        for state in (State.SET, State.UNKNOWN):
+            if any(option.state is state for option in judged):
+                return _SET if state is State.SET else _UNKNOWN
+        if UNSEEN in slots:
+            return _UNKNOWN
+        return judged[0] if judged else MISSING
 
     def home(self, module: Module, node: ast.AST) -> Module:
         if node in module.parents:
