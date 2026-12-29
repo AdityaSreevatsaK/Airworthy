@@ -35,7 +35,20 @@ _PLAIN_TYPES = {"str", "int", "float", "bool", "bytes", "dict", "list", "tuple",
 _TYPE_WRAPPERS = {"Optional", "Union", "Annotated", "Final", "ClassVar"}
 
 Written = tuple[Module, ast.AST]
-Assigned = tuple[Module, ast.Attribute, ast.AST | None]  # `client.timeout = 20`: where, the left side, the value
+
+
+@dataclass(frozen=True)
+class Change:
+    """`client.timeout = 20`, or the same done with setattr."""
+
+    node: ast.expr  # the attribute that is assigned, or the call that assigns it
+    holder: ast.expr  # what is changed
+    name: str | None  # None: worked out as the code runs, so it may be any setting
+    value: ast.AST | None  # None: not written as an expression
+    around: ast.AST  # what the statement that makes the change is directly in
+
+
+Assigned = tuple[Module, Change]
 
 
 @dataclass(frozen=True)
@@ -84,7 +97,7 @@ class Values:
         self.passed = Passed(self)
         self._states: dict[tuple, Option] = {}
         self._callbacks: dict[Module, set[tuple[ast.AST | None, str]]] = {}
-        self._module_options: dict[str, list[Assigned]] | None = None
+        self._module_options: dict[str | None, list[Assigned]] | None = None
         self._changes: dict[ast.Call, list[tuple[tuple[ast.Call, ...], Assigned]]] | None = None
         self._calls: dict[ast.AST, Calls | None] = {}
         self._nested = 0
@@ -587,26 +600,32 @@ class Values:
 
         The option is UNKNOWN if the assignment may not have run before the call.
         """
-        option, target, module = self._in_force(self._assigned_options().get(name, []), call.target, call)
-        return option, getattr(module.parents.get(target), "value", None), module
+        found = self._assigned_options()
+        option, change, module = self._in_force(found.get(name, []) + found.get(None, []), call.target, call)
+        return option, change.value if change is not None else None, module
 
     def _in_force(
         self, places: list[Assigned], target: Target, call: AICall | None,
-    ) -> tuple[Option, ast.Attribute | None, Module]:
-        """What a list of assignments to one setting says about a call, and the one that says it."""
+    ) -> tuple[Option, Change | None, Module]:
+        """What a list of changes to one setting says about a call, and the one that says it."""
         assert call is not None or target.module is not None
         result = MISSING, None, call.module if call is not None else target.module
         if len(places) > _MAX_STEPS:
             return _UNKNOWN, places[0][1], places[0][0]
-        for module, attribute, value in places:
-            runs = self._runs_before(module, attribute, target, call)
+        # One with a name worked out as the code runs may undo or replace any other, so nothing is certain.
+        for module, change in places:
+            if change.name is None and self._runs_before(module, change, target, call) is not False:
+                return _UNKNOWN, change, module
+        for module, change in places:
+            runs = self._runs_before(module, change, target, call)
             if runs is False:
                 continue
-            option = self.state(module, value, timeout=attribute.attr == "timeout") if value is not None else _SET
+            value = change.value
+            option = self.state(module, value, timeout=change.name == "timeout") if value is not None else _SET
             if runs is None and result[0].state is not State.SET:
-                result = _UNKNOWN, attribute, module
+                result = _UNKNOWN, change, module
             elif runs:
-                result = option, attribute, module
+                result = option, change, module
                 if option.state is State.SET:
                     break
         return result
@@ -614,50 +633,63 @@ class Values:
     # -- settings changed after a client is made ------------------------------------
 
     def changed(self, target: Target, name: str) -> list[Assigned]:
-        """Assignments such as `client.timeout = 20` that reach a client or model, in any file."""
+        """Changes such as `client.timeout = 20` that reach, or may reach, a setting of a client or model."""
         if self._changes is None:
             self._changes = {}
             for module in self.project.app_modules:
                 for node in module.nodes:
-                    if self.is_setting_change(node):
-                        place = module, node, getattr(module.parents[node], "value", None)
-                        owners = {o.origin: o for o in self.project.resolve_any(module, node.value)}
+                    change = self.setting_change(module, node)
+                    if change is not None:
+                        owners = {o.origin: o for o in self.project.resolve_any(module, change.holder)}
                         for origin, owner in owners.items():
                             if origin is not None:
-                                self._changes.setdefault(origin, []).append((owner.layers, place))
+                                self._changes.setdefault(origin, []).append((owner.layers, (module, change)))
         found = self._changes.get(target.origin, []) if target.origin is not None else []
         # A copy made by with_options has its own settings, so a change to it does not reach the original.
-        return [p for layers, p in found if p[1].attr == name and target.layers[:len(layers)] == layers]
+        return [p for layers, p in found if p[1].name in (name, None) and target.layers[:len(layers)] == layers]
 
     @staticmethod
-    def is_setting_change(node: ast.AST) -> bool:
-        return isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr in _CHANGEABLE
+    def setting_change(module: Module, node: ast.AST) -> Change | None:
+        """The change to a setting that a node makes, or may make if its name is worked out as the code runs."""
+        change = _change(module, node)
+        return change if change is not None and (change.name is None or change.name in _CHANGEABLE) else None
 
     def later_option(
         self, target: Target, name: str, call: AICall | None = None,
-    ) -> tuple[Option, ast.Attribute | None, Module]:
-        """The same as module_option, for `client.timeout = 20`. Without a call, when the client is made."""
-        return self._in_force(self.changed(target, name), target, call)
+    ) -> tuple[Option, ast.expr | None, Module]:
+        """The same as module_option, for `client.timeout = 20`. Without a call, when the client is made.
 
-    def _assigned_options(self) -> dict[str, list[Assigned]]:
+        The second part is the assignment, or the setattr call, that says so.
+        """
+        option, change, module = self._in_force(self.changed(target, name), target, call)
+        return option, change.node if change is not None else None, module
+
+    def set_by_unknown_name(self, target: Target, name: str, call: AICall | None = None) -> bool:
+        """Whether `setattr(client, key, value)` may have replaced a setting. Without a call, at any time."""
+        return any(
+            change.name is None and self._runs_before(module, change, target, call) is not False
+            for module, change in self.changed(target, name)
+        )
+
+    def _assigned_options(self) -> dict[str | None, list[Assigned]]:
+        """What is set on the `openai` module, by name. None: a name worked out as the code runs."""
         if self._module_options is None:
             self._module_options = {}
             for module in self.project.app_modules:
                 for node in module.nodes:
+                    change = _change(module, node)
                     if (
-                        isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-                        and module.qualname(node.value) == "openai" and module.binding(node.value) is None
+                        change is not None and module.qualname(change.holder) == "openai"
+                        and module.binding(change.holder) is None
                     ):
-                        value = getattr(module.parents[node], "value", None)
-                        self._module_options.setdefault(node.attr, []).append((module, node, value))
+                        self._module_options.setdefault(change.name, []).append((module, change))
         return self._module_options
 
-    def _runs_before(
-        self, module: Module, assigned: ast.Attribute, target: Target, call: AICall | None,
-    ) -> bool | None:
-        """Whether an assignment is in force when a call is made. None if the code cannot settle it."""
+    def _runs_before(self, module: Module, change: Change, target: Target, call: AICall | None) -> bool | None:
+        """Whether a change is in force when a call is made. None if the code cannot settle it."""
+        # Its position is that of what is changed: in `setattr(OpenAI(), ...)`, the client is not made later.
+        assigned, statement = change.holder, change.around
         function = module.function(assigned)
-        statement = module.parents[module.parents[assigned]]
         if call is not None and module is call.module and function is module.function(call.node) and _after(assigned, call.node):
             return False
         if target.origin in module.parents and function is module.function(target.origin):
@@ -685,6 +717,48 @@ class Values:
         if any(m not in (None, module) for m in imported(module)):
             return True
         return any(m is module for other in self.project.app_modules if other is not module for m in imported(other))
+
+
+def _change(module: Module, node: ast.AST) -> Change | None:
+    """`x.name = value`, `setattr(x, "name", value)` or `object.__setattr__(x, "name", value)`."""
+    if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+        parent = module.parents[node]
+        return Change(node, node.value, node.attr, getattr(parent, "value", None), module.parents[parent])
+    if not (isinstance(node, ast.Call) and _is_setter(module, node.func)):
+        return None
+    args = node.args
+    if len(args) < 2 or isinstance(args[0], ast.Starred):
+        return None
+    name, value = None, None
+    if not any(isinstance(arg, ast.Starred) for arg in args):
+        if len(args) != 3:
+            return None
+        name, value = _text(args[1]), args[2]
+    parent = module.parents[node]
+    # Inside a larger expression, such as `ready and setattr(...)`, it may not run.
+    around = module.parents[parent] if isinstance(parent, ast.Expr) else node
+    return Change(node, args[0], name, value, around)
+
+
+def _is_setter(module: Module, func: ast.expr) -> bool:
+    """Whether a function is the builtin setattr or object.__setattr__, and not another with that name."""
+    if isinstance(func, ast.Attribute) and func.attr == "__setattr__":
+        return _is_builtin(module, func.value, "object")
+    return _is_builtin(module, func, "setattr")
+
+
+def _is_builtin(module: Module, expr: ast.expr, name: str) -> bool:
+    if module.qualname(expr) == "builtins." + name:
+        return True
+    return (
+        isinstance(expr, ast.Name) and expr.id == name and name not in module.imports
+        and module.binding(expr) is None and not module.partly_hidden(expr)
+        and not module.definitions(expr) and not module.definitions(expr, classes=True)
+    )
+
+
+def _text(expr: ast.expr) -> str | None:
+    return expr.value if isinstance(expr, ast.Constant) and isinstance(expr.value, str) else None
 
 
 def _path(expr: ast.AST) -> tuple[str, ...] | None:

@@ -49,6 +49,7 @@ def test_a_client_passed_in_is_judged_where_it_is_made(timeouts, code, expected)
     SDK + ASK + "ask(limited)\nThread(target=ask, args=(other,)).start()\n",
     SDK + ASK + "def outer(c):\n    if x: c = limited\n    ask(c)\nouter(plain)\n",
     SDK + ASK.replace("    ", "    client.timeout = 5\n    ") + "ask(plain)\n",
+    SDK + ASK.replace("    ", "    setattr(client, 'timeout', 5)\n    ") + "ask(plain)\n",
     SDK + "client = plain\ndef ask(client=client):\n    return " + CALL + "ask()\n",
     SERVICE + "class T(S): pass\nS(limited).ask()\n",
     SERVICE + "s = S(limited)\ns.client = make()\ns.ask()\n",

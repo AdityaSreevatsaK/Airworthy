@@ -92,6 +92,8 @@ _STREAMED = "the answer is streamed, so the call is left for you to change"
 _SET_ELSEWHERE = "the value comes from a variable, a Timeout object or a later change, so change it where it is set"
 _SET_LATER = "client.timeout is set in code that may not run before this call"
 _LIMIT_LATER = "max_tokens is set in code that may not run before the model is used"
+_SET_BY_NAME = "setattr is given a name worked out as the code runs, so it may change the timeout"
+_LIMIT_BY_NAME = "setattr is given a name worked out as the code runs, so it may change max_tokens"
 _PASSED_IN = "a client or model passed in may be used instead of the one created in the code"
 _ANOTHER = "something other than what was found here may be used in its place, and the change may not suit it"
 _MAYBE_LIMITED = "a time limit is set around a call that may be to this code, or to something else with the same name"
@@ -391,10 +393,11 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         if limited[call] is None and given[call][0].state is not State.SET:
             given[call], reasons[call] = (Option(State.UNKNOWN), None), _MAYBE_LIMITED
         if call.target.api == "sdk" and given[call][0].state is State.MISSING:
-            later, attribute, _ = values.later_option(call.target, "timeout", call)
+            later, assigned, _ = values.later_option(call.target, "timeout", call)
             if later.state is not State.MISSING:
-                given[call] = replace(later, literal=False), attribute
-                reasons[call] = _SET_LATER
+                given[call] = replace(later, literal=False), assigned
+                by_name = values.set_by_unknown_name(call.target, "timeout", call)
+                reasons[call] = _SET_BY_NAME if by_name else _SET_LATER
 
     through = _calls_through(project, users)
     doubted = {(call.target.origin, call) for call in values.passed.unsure}
@@ -409,9 +412,13 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
     for target in project.constructors:
         assert target.origin is not None and target.module is not None
         option, reason = _constructor_timeout(values, target)
-        if option.state is State.SET:
-            continue
         direct = users[target.origin]
+        if option.state is State.SET:
+            # The limit it is made with does not count where setattr may have replaced it.
+            unchecked += [
+                Unchecked(1, c.module.rel, c.node.lineno, _SET_BY_NAME) for c in direct if reasons[c] == _SET_BY_NAME
+            ]
+            continue
         calls = {c: given[c][0].state for c in direct}
         # Only a limit around an agent's run says anything about the model inside it.
         calls |= {c: State.SET if c in covered else State.MISSING for c in through.get(target.origin, ())}
@@ -428,7 +435,8 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         if not calls and target.api == "sdk":  # used somewhere out of sight
             later = values.later_option(target, "timeout")[0].state
             if later is State.UNKNOWN:
-                unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, _SET_LATER))
+                reason = _SET_BY_NAME if values.set_by_unknown_name(target, "timeout") else _SET_LATER
+                unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, reason))
             if later in (State.SET, State.UNKNOWN):
                 continue
         # With no call that is known to use it, each call may set its own limit.
@@ -1032,6 +1040,7 @@ def check_failures(project: Project, values: Values) -> list[Finding]:
 
 
 _SERVER = "the parameter name depends on the Azure or custom server version"
+_SERVER_BY_NAME = "setattr is given a name worked out as the code runs, so it may change the server"
 _PASSED_IN_SERVER = "a client passed in may be used here, and its server may not accept this option"
 _OLD_NAME = "max_tokens is used here, which reasoning models reject, so replace it with max_completion_tokens"
 _FILLS_CONTEXT = "the limit has to leave room for the prompt, because this older model counts both together"
@@ -1062,8 +1071,11 @@ def _with_extras(state: State, extras: ast.expr | None, names: tuple[str, ...]) 
 
 def _other_server(values: Values, target: Target, call: AICall | None = None) -> str:
     """Why a client or model may not accept the usual options, or "" if it uses the provider's own server."""
-    if Also.OTHER_SERVER in target.also or any(values.changed(target, name) for name in SERVER_OPTIONS):
+    if Also.OTHER_SERVER in target.also:
         return _SERVER
+    changes = [change for name in SERVER_OPTIONS for _, change in values.changed(target, name)]
+    if changes:
+        return _SERVER if any(change.name for change in changes) else _SERVER_BY_NAME
     if target.origin is not None:
         return _PASSED_IN_SERVER if call is not None and Also.PASSED_IN in target.also else ""
     if target.library == "azure":
@@ -1171,6 +1183,14 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         state = _with_extras(direct, extra, CHAT_TOKENS)
         if state is State.MISSING and extra is None and values.may_hold(target.module, target.origin, ("model_kwargs",)):
             state = State.UNKNOWN
+        # The limit it is made with does not count where setattr may have replaced it.
+        if state is State.SET:
+            unchecked += [
+                Unchecked(3, c.module.rel, c.node.lineno, _LIMIT_BY_NAME) for c in users[target.origin]
+                if values.set_by_unknown_name(target, "max_tokens", c) and _effective(
+                    values, c.module, [layer for layer in c.settings if layer is not target.origin], CHAT_TOKENS
+                )[0].state is State.MISSING
+            ]
         # LangChain limits the older text models itself, unless told not to with max_tokens=-1.
         if state is State.SET or target.kind == "text" and state is not State.NONE:
             continue
@@ -1185,9 +1205,11 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         for call, given in calls.items():
             later = values.later_option(target, "max_tokens", call)[0].state
             if given is State.MISSING and later in (State.SET, State.UNKNOWN):
-                calls[call], reasons[call] = later, _LIMIT_LATER
+                by_name = values.set_by_unknown_name(target, "max_tokens", call)
+                calls[call], reasons[call] = later, _LIMIT_BY_NAME if by_name else _LIMIT_LATER
         if not calls and values.changed(target, "max_tokens"):
-            unchecked.append(Unchecked(3, target.module.rel, target.origin.lineno, _LIMIT_LATER))
+            reason = _LIMIT_BY_NAME if values.set_by_unknown_name(target, "max_tokens") else _LIMIT_LATER
+            unchecked.append(Unchecked(3, target.module.rel, target.origin.lineno, reason))
             continue
         hidden = [c for c, s in calls.items() if s is State.UNKNOWN]
         if calls and target.origin not in in_agents and all(s is State.SET for s in calls.values()):
