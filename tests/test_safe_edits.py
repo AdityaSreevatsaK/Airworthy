@@ -62,6 +62,30 @@ def test_a_timeout_set_after_the_client_is_made_counts(check, code, expected):
 
 
 @pytest.mark.parametrize("code, expected", [
+    ("client = OpenAI()\nclient.timeout = 5\nclient.timeout = None\n", [(1, None)]),
+    ("client = OpenAI()\nclient.timeout = None\nclient.timeout = 5\n", []),
+    ("client = OpenAI()\nclient.timeout = 5\nif slow: client.timeout = None\n", [(1, "unchecked")]),
+    ("client = OpenAI(timeout=5)\nif slow: client.timeout = None\n", [(1, "unchecked")]),
+])
+def test_the_last_timeout_set_wins(check, code, expected):
+    assert judged(check({"app.py": SDK + code + LIMITED}), 1) == expected
+
+
+def test_the_last_module_timeout_set_wins(check):
+    code = "import openai\nopenai.timeout = 5\nopenai.timeout = None\n" + LIMITED.replace("client.", "openai.")
+    assert judged(check({"app.py": code}), 1) == [(1, None)]
+
+
+@pytest.mark.parametrize("code, expected", [
+    ("llm.max_tokens = 5\nllm.max_tokens = None\n", [(3, None)]),
+    ("llm.max_tokens = None\nllm.max_tokens = 5\n", []),
+])
+def test_the_last_answer_length_limit_set_wins(check, code, expected):
+    model = "from langchain_openai import ChatOpenAI\nllm = ChatOpenAI(timeout=5)\n"
+    assert judged(check({"app.py": model + code + "llm.invoke('x')\n"}), 3) == expected
+
+
+@pytest.mark.parametrize("code, expected", [
     ("client = OpenAI()\nsetattr(client, 'timeout', 20)\n", []),
     ("client = OpenAI(timeout=5)\nobject.__setattr__(client, 'timeout', None)\n", [(1, None)]),
     ("client = OpenAI(timeout=5)\nsetattr(client, name, value)\n", [(1, "unchecked")]),

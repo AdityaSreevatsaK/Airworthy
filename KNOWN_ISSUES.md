@@ -117,6 +117,15 @@ Settings changed after a client or model is made:
   wrong: `client.__setattr__(...)`, `patch.object`, writing to `client.__dict__` or `vars(client)`,
   `setattr` under another name, and a project function that does the setting for an object that is
   not a parameter or a followed client.
+- The last change that is sure to run before a call wins. Where the order cannot be seen and the
+  values disagree on whether there is a limit, the setting is listed as "could not be checked".
+  That happens with changes in different functions, such as `__init__` and another method, in
+  different files, or in both branches of an `if`, and with a change in one branch of an `if` when
+  the call is in the other, even though that change cannot run first.
+- An `if` with an `else` that both set a limit, on a client made without one, is still listed as
+  "could not be checked".
+- In a loop, a change written after the call counts for the next time round. A function that is
+  called again, and changes a shared client after its call, is not seen that way.
 - If the name given to `setattr` is worked out as the code runs, the timeout or answer length limit
   that it may change is listed as "could not be checked".
 

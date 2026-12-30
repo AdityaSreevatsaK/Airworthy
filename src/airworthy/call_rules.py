@@ -393,7 +393,8 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         if limited[call] is None and given[call][0].state is not State.SET:
             given[call], reasons[call] = (Option(State.UNKNOWN), None), _MAYBE_LIMITED
         if call.target.api == "sdk" and given[call][0].state is State.MISSING:
-            later, assigned, _ = values.later_option(call.target, "timeout", call)
+            made = _constructor_timeout(values, call.target)[0] if call.target.origin is not None else MISSING
+            later, assigned, _ = values.later_option(call.target, "timeout", call, made)
             if later.state is not State.MISSING:
                 given[call] = replace(later, literal=False), assigned
                 by_name = values.set_by_unknown_name(call.target, "timeout", call)
@@ -414,9 +415,10 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         option, reason = _constructor_timeout(values, target)
         direct = users[target.origin]
         if option.state is State.SET:
-            # The limit it is made with does not count where setattr may have replaced it.
+            # The limit it is made with does not count where setattr or a later change may have replaced it.
             unchecked += [
-                Unchecked(1, c.module.rel, c.node.lineno, _SET_BY_NAME) for c in direct if reasons[c] == _SET_BY_NAME
+                Unchecked(1, c.module.rel, c.node.lineno, reasons[c]) for c in direct
+                if reasons[c] == _SET_BY_NAME or reasons[c] == _SET_LATER and given[c][0].state is State.UNKNOWN
             ]
             continue
         calls = {c: given[c][0].state for c in direct}
@@ -1183,14 +1185,24 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         state = _with_extras(direct, extra, CHAT_TOKENS)
         if state is State.MISSING and extra is None and values.may_hold(target.module, target.origin, ("model_kwargs",)):
             state = State.UNKNOWN
-        # The limit it is made with does not count where setattr may have replaced it.
+        # The limit it is made with does not count where setattr or a later change may have replaced it.
         if state is State.SET:
-            unchecked += [
-                Unchecked(3, c.module.rel, c.node.lineno, _LIMIT_BY_NAME) for c in users[target.origin]
-                if values.set_by_unknown_name(target, "max_tokens", c) and _effective(
+            made = replace(option, state=state)
+            after = {
+                c: values.later_option(target, "max_tokens", c, made)[0] for c in users[target.origin]
+                if _effective(
                     values, c.module, [layer for layer in c.settings if layer is not target.origin], CHAT_TOKENS
                 )[0].state is State.MISSING
+            }
+            unchecked += [
+                Unchecked(3, c.module.rel, c.node.lineno, _LIMIT_BY_NAME
+                          if values.set_by_unknown_name(target, "max_tokens", c) else _LIMIT_LATER)
+                for c, limit in after.items() if limit.state is State.UNKNOWN
             ]
+            cleared = [limit for limit in after.values() if limit.state is State.NONE]
+            if cleared:
+                add(target.module, target.origin, "max_tokens", CHAT_TOKENS, replace(cleared[0], literal=False),
+                    not target.certain, "")
         # LangChain limits the older text models itself, unless told not to with max_tokens=-1.
         if state is State.SET or target.kind == "text" and state is not State.NONE:
             continue
@@ -1202,8 +1214,10 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
         }
         calls = {c: limit.state for c, limit in limits.items()}
         reasons = dict.fromkeys(calls, _VIA_KWARGS)
+        cleared_later = False  # a limit added where the model is made would be taken away again
         for call, given in calls.items():
             later = values.later_option(target, "max_tokens", call)[0].state
+            cleared_later = cleared_later or given is State.MISSING and later is State.NONE
             if given is State.MISSING and later in (State.SET, State.UNKNOWN):
                 by_name = values.set_by_unknown_name(target, "max_tokens", call)
                 calls[call], reasons[call] = later, _LIMIT_BY_NAME if by_name else _LIMIT_LATER
@@ -1226,6 +1240,8 @@ def check_tokens(project: Project, options: FixOptions, values: Values) -> tuple
             manual = _FILLS_CONTEXT
         elif server := _other_server(values, target):
             manual = server
+        elif cleared_later:
+            manual = _SET_ELSEWHERE
         elif extra is not None:
             manual = "model_kwargs is also used here, so the two could conflict"
         elif any(c.streaming for c in calls):

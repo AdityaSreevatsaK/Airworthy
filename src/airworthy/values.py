@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .analysis import (
     AICall, Binding, FUNCTIONS, Module, Project, SERVER_OPTIONS, State, Target, attr_name, given, is_none, keyword,
@@ -605,30 +605,104 @@ class Values:
         return option, change.value if change is not None else None, module
 
     def _in_force(
-        self, places: list[Assigned], target: Target, call: AICall | None,
+        self, places: list[Assigned], target: Target, call: AICall | None, made: Option = MISSING,
     ) -> tuple[Option, Change | None, Module]:
-        """What a list of changes to one setting says about a call, and the one that says it."""
+        """What a list of changes to one setting says about a call, and the one that says it.
+
+        `made` is what applies if none of them has run. The list is not in the order they run.
+        """
         assert call is not None or target.module is not None
-        result = MISSING, None, call.module if call is not None else target.module
+        nowhere = MISSING, None, call.module if call is not None else target.module
         if len(places) > _MAX_STEPS:
             return _UNKNOWN, places[0][1], places[0][0]
         # One with a name worked out as the code runs may undo or replace any other, so nothing is certain.
         for module, change in places:
             if change.name is None and self._runs_before(module, change, target, call) is not False:
                 return _UNKNOWN, change, module
+        earlier: list[tuple[Module, Change, bool | None]] = []
+        next_turn: list[Assigned] = []
         for module, change in places:
             runs = self._runs_before(module, change, target, call)
-            if runs is False:
-                continue
-            value = change.value
-            option = self.state(module, value, timeout=change.name == "timeout") if value is not None else _SET
-            if runs is None and result[0].state is not State.SET:
-                result = _UNKNOWN, change, module
-            elif runs:
-                result = option, change, module
-                if option.state is State.SET:
-                    break
+            if runs is not False:
+                earlier.append((module, change, runs))
+            elif call is not None and self._in_next_turn(places, module, change, target, call):
+                next_turn.append((module, change))
+        # One that another is sure to replace before the call no longer counts.
+        left = [
+            (module, change, runs) for module, change, runs in earlier
+            if not any(self._replaces(later, (module, change), call) for later in earlier)
+        ]
+        result, now = nowhere, made
+        if left:
+            options = [self._changed_to(module, change) for module, change, _ in left]
+            states = {option.state for option in options}
+            if not any(runs for _, _, runs in earlier):
+                states.add(made.state)
+            chosen = max(range(len(left)), key=lambda i: (bool(left[i][2]), i))
+            now = _UNKNOWN if len(states) > 1 else replace(options[chosen], certain=all(o.certain for o in options))
+            result = now, left[chosen][1], left[chosen][0]
+        # In a loop, a change after the call is in force the next time round. It can only take a limit away.
+        for module, change in next_turn:
+            if now.state is State.SET and self._changed_to(module, change).state is State.NONE:
+                return _UNKNOWN, change, module
         return result
+
+    def _changed_to(self, module: Module, change: Change) -> Option:
+        if change.value is None:
+            return _SET
+        return self.state(module, change.value, timeout=change.name == "timeout")
+
+    def _replaces(self, later: tuple, earlier: Assigned, call: AICall | None) -> bool:
+        """Whether one change is sure to undo another before the call."""
+        module, change, runs = later
+        other_module, other = earlier
+        function, other_function = module.function(change.holder), other_module.function(other.holder)
+        if module is other_module and function is other_function:
+            return _after(change.holder, other.holder) and self._follows(module, change, other.node, call)
+        # Code outside every function does not run between a change in a function and the call after it.
+        return (
+            other_function is None and function is not None and call is not None and module is call.module
+            and function is module.function(call.node) and self._follows(module, change, call.node, call)
+        )
+
+    def _follows(self, module: Module, change: Change, node: ast.AST, call: AICall | None) -> bool:
+        """Whether a change runs whenever an earlier node does, or a later one in its function is reached."""
+        if change.around is change.node:  # such as `ready and setattr(...)`
+            return False
+        each: ast.AST = change.node
+        while each in module.parents:
+            parent = module.parents[each]
+            if isinstance(each, ast.stmt):
+                block = next(b for _, b in ast.iter_fields(parent) if isinstance(b, list) and each in b)
+                if _inside(module, node, block):
+                    # An error part of the way through a `try` can skip the rest of it.
+                    skippable = isinstance(parent, ast.Try) and block is parent.body
+                    return not skippable or call is not None and _inside(module, call.node, block)
+                if not isinstance(parent, (ast.With, ast.AsyncWith)):
+                    return False
+            each = parent
+        return False
+
+    def _in_next_turn(
+        self, places: list[Assigned], module: Module, change: Change, target: Target, call: AICall,
+    ) -> bool:
+        """Whether a change written after a call runs before it the next time round a loop."""
+        if module is not call.module or module.function(change.holder) is not module.function(call.node):
+            return False
+        around = set(module.ancestors(change.node))
+        # A client made again each time round does not keep the change.
+        made = set(module.ancestors(target.origin)) if target.origin in module.parents else set()
+        loops = [
+            loop for loop in module.ancestors(call.node)
+            if isinstance(loop, (ast.For, ast.AsyncFor, ast.While)) and loop in around and loop not in made
+        ]
+        # Unless it is set again, in the loop, before the call.
+        return bool(loops) and not any(
+            other.name == change.name and loops[0] in module.ancestors(other.node)
+            and self._runs_before(module, other, target, call) is not False
+            and self._follows(module, other, call.node, call)
+            for place, other in places if place is module
+        )
 
     # -- settings changed after a client is made ------------------------------------
 
@@ -655,13 +729,14 @@ class Values:
         return change if change is not None and (change.name is None or change.name in _CHANGEABLE) else None
 
     def later_option(
-        self, target: Target, name: str, call: AICall | None = None,
+        self, target: Target, name: str, call: AICall | None = None, made: Option = MISSING,
     ) -> tuple[Option, ast.expr | None, Module]:
         """The same as module_option, for `client.timeout = 20`. Without a call, when the client is made.
 
-        The second part is the assignment, or the setattr call, that says so.
+        The second part is the assignment, or the setattr call, that says so. `made` is what the
+        client or model is made with. The option is MISSING if no change applies.
         """
-        option, change, module = self._in_force(self.changed(target, name), target, call)
+        option, change, module = self._in_force(self.changed(target, name), target, call, made)
         return option, change.node if change is not None else None, module
 
     def set_by_unknown_name(self, target: Target, name: str, call: AICall | None = None) -> bool:
@@ -776,6 +851,11 @@ def _field_default(value: ast.AST) -> ast.AST | None:
         return value
     default = keyword(value, "default") or (value.args[0] if value.args else None)
     return None if isinstance(default, ast.Constant) and default.value is ... else default
+
+
+def _inside(module: Module, node: ast.AST, block: list[ast.stmt]) -> bool:
+    """Whether a node is in one of these statements."""
+    return any(each in block for each in (node, *module.ancestors(node)))
 
 
 def _after(node: ast.expr, other: ast.expr) -> bool:
