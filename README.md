@@ -91,8 +91,13 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
   occur part-way through.
 - **Rule 3:** the Anthropic SDK does not make a call without `max_tokens`, and `ChatAnthropic`
   always sets a limit itself, so this rule does not apply to them.
-- **Rule 5:** only complete, random-looking keys in known formats are confirmed. Everything else is
-  "possible". Placeholders, such as `api_key="ollama"` for a local server, are not reported.
+- **Rule 4:** a call whose failures are logged but whose successes are not is still reported. Any
+  finding of this rule is "possible" if there is a log line anywhere in the same file, if the app
+  imports a tracing library such as Langfuse or OpenTelemetry, if the call's LangChain callbacks
+  cannot be followed, if its SDK client cannot be traced, or if it runs a LangGraph graph.
+- **Rule 5:** only complete, random-looking keys in known formats are confirmed, and only outside test
+  files. Everything else is "possible", including a complete key in a test. Placeholders, such as
+  `api_key="ollama"` for a local server, are not reported.
 - **Rule 7:** constants and `os.getenv` defaults count too. A name that looks like a key or password
   is reported but not shown.
 - **Rule 8:** Anthropic's tool runner needs `max_iterations`, because the library sets no limit. If
@@ -157,7 +162,8 @@ Each app starts at 100 and loses points for every finding:
   decide the grade.
 - **A** is 95 or more, **B** 80, **C** 65, **D** 40 and **F** below 40.
 - A confirmed key in the code limits the grade to D, however many other fixes are made.
-- Any other high or critical finding, even a possible one, limits the grade to B.
+- Any other high or critical finding, even a possible one, limits the grade to B. That includes a key
+  in a test file, which costs 10 points instead of 20.
 - Settings and safeguards that could not be checked cost no points, but limit the grade to B, and
   the verdict says so if the app would otherwise have had an A.
 - If any file or folder could not be read, the grade is limited to C and the report says so.
@@ -234,7 +240,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   defines it and it plainly runs the function and returns its result. Framework-level handlers, such
   as web middleware, are not seen, so check findings marked "possible".
 - Any log line in the function that makes a call, or in a decorator from the same project, counts as
-  logging, even if it records little. So does any LangChain callback.
+  logging, even if it records little, unless it is in an `except` block. Lines there record only
+  failures, so if there are no others, the call is still reported. Any LangChain callback counts.
 - Personal data is guessed from names such as `email` and from email addresses in text. It will miss
   some cases and flag some harmless ones.
 - Secrets are matched by known key formats, by names such as `api_key`, after the word "Bearer" and

@@ -70,6 +70,11 @@ def test_the_defaults_that_the_severities_rest_on(monkeypatch):
     model = ChatAnthropic(model="claude-x")
     for client in (model._client, model._async_client):
         assert (client.timeout, client.max_retries) == (None, 2)
+    model.default_request_timeout = 45
+    assert model._client.timeout is None  # too late: the client is made once
+    model = ChatAnthropic(model="claude-x")
+    model.default_request_timeout = 45
+    assert (model._client.timeout, model._async_client.timeout) == (45, 45)
     assert model.max_tokens > 0 and ChatAnthropic(model="claude-x", max_tokens=None).max_tokens > 0
 
 
@@ -83,6 +88,48 @@ def test_chat_anthropic_takes_its_timeout_from_more_than_one_place(check, option
     make = "import anthropic\n" + CHAT.replace("'claude-x'", "'claude-x', " + options)
     result = check(make + GUARDED.replace("CALL", "llm.invoke(q)"), test_app=ANSWER_TEST)
     assert ({f.rule_id for f in result.findings}, {u.rule_id for u in result.unchecked}) == (rules, unchecked)
+
+
+LATER = "llm.default_request_timeout = {}\n"
+INVOKE = "llm.invoke('x')\n"
+LIMITED = CHAT.replace("'claude-x'", "'claude-x', timeout=45")
+ASK_LATER = "def ask(q): return llm.invoke(q)\n"
+
+
+@pytest.mark.parametrize("code, line, listed", [
+    (CHAT + LATER.format(45) + INVOKE, None, 0),
+    (LIMITED + LATER.format(None) + INVOKE, 3, 0),
+    (LIMITED + "setattr(llm, 'default_request_timeout', None)\n" + INVOKE, 3, 0),
+    (LIMITED + LATER.format(None) + "from langchain.agents import create_agent\ncreate_agent(llm, []).invoke(q)\n", 3, 0),
+    (LIMITED + LATER.format(None) + "def ask(m: ChatAnthropic): return m.invoke('x')\nask(llm)\n", 3, 0),
+    (CHAT + INVOKE + LATER.format(45) + INVOKE, 2, 0),
+    # The model keeps the timeout it had when it was first used.
+    (LIMITED + INVOKE + LATER.format(None) + INVOKE, None, 0),
+    (CHAT + INVOKE + LATER.format(None) + INVOKE, 2, 0),
+    (LIMITED + "if q: " + INVOKE + LATER.format(None) + INVOKE, None, 1),
+    (LIMITED + ASK_LATER + "ask(1)\n" + LATER.format(None) + "ask(2)\n", None, 1),
+])
+def test_chat_anthropic_reads_a_later_timeout_when_it_is_first_used(check, code, line, listed):
+    result = check(code)
+    found = [f for f in result.findings if f.rule_id == 1]
+    assert ([f.line for f in found], sum(u.rule_id == 1 for u in result.unchecked)) == ([line] if line else [], listed)
+    assert all((f.edit is None) == (line == 3) and not f.possible for f in found)  # no edit that is undone later
+
+
+@pytest.mark.parametrize("later", [
+    "def change(m): m.default_request_timeout = 45\nchange(llm)\n" + INVOKE,  # through a parameter
+    # An agent that is not seen to run.
+    LATER.format(None) + "from langchain.agents import create_agent\n"
+    "def make(m: ChatAnthropic): return create_agent(m, [])\nmake(llm)\n" + INVOKE,
+])
+def test_no_edit_is_offered_where_a_change_to_chat_anthropic_may_replace_it(check, later):
+    made = [f for f in check(CHAT + later).findings if f.rule_id == 1 and f.line == 2]
+    assert [(f.edit, f.possible) for f in made] == [(None, True)]
+
+
+def test_a_later_timeout_has_no_effect_on_chat_openai(check):
+    make = "from langchain_openai import ChatOpenAI\nllm = ChatOpenAI(max_tokens=5)\nllm.request_timeout = 45\n"
+    assert [f.line for f in check(make + LATER.format(45) + INVOKE).findings if f.rule_id == 1] == [2]
 
 
 @pytest.mark.parametrize("code, reason", [

@@ -130,6 +130,7 @@ LAYER_METHODS = {
     "with_fallbacks", "with_structured_output", "with_types", "with_listeners", "with_alisteners",
     "configurable_fields", "configurable_alternatives",
 }
+CHAT_ANTHROPIC_SETTING = "default_request_timeout"  # its own name for the timeout
 PIPE_METHODS = {"pipe", "assign", "map", "pick"}  # chain methods that work like `|`
 # LangChain objects that run what they are given. Others with "chain" or similar in the name need a model.
 _CONTAINERS = {
