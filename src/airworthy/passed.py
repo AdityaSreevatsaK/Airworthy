@@ -14,7 +14,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from .analysis import (
-    AICall, Also, Binding, LAYER_METHODS, Module, RUN_METHODS, Target, attr_name, class_around, is_none, keyword, sdk_of,
+    AICall, Also, Binding, CHAT_ANTHROPIC_SETTING, LAYER_METHODS, Module, RUN_METHODS, Target, attr_name, class_around,
+    is_none, keyword, sdk_of,
 )
 
 if TYPE_CHECKING:
@@ -92,16 +93,16 @@ class Passed:
     def _sources(self, module: Module, expr: ast.AST) -> list[Source]:
         """Everything an expression may stand for, or nothing if some of it is out of sight."""
         found, complete = self._follow(module, expr)
-        changed = any(s.target.origin in self._changed_later for s in found)
+        changed = any(s.target.origin in self.changed_later for s in found)
         return found if complete and not changed else []
 
     @cached_property
-    def _changed_later(self) -> set[ast.Call]:
-        """Clients with a setting that is changed through a parameter, as in `client.timeout = 5`.
+    def changed_later(self) -> dict[ast.Call, set[str | None]]:
+        """Clients with settings that are changed through a parameter, as in `client.timeout = 5`, and their names.
 
         Values.changed covers the other changes. Which calls come after one of these is not followed.
         """
-        found = set()
+        found: dict[ast.Call, set[str | None]] = {}
         for module in self.project.app_modules:
             for node in module.nodes:
                 change = self.values.setting_change(module, node)
@@ -109,7 +110,11 @@ class Passed:
                     continue
                 if any(t.origin is not None for t in self.project.resolve_any(module, change.holder)):
                     continue
-                found |= {s.target.origin for s in self._follow(module, change.holder)[0]}
+                for source in self._follow(module, change.holder)[0]:
+                    target = source.target
+                    # Only ChatAnthropic has a setting with this name.
+                    if change.name != CHAT_ANTHROPIC_SETTING or (target.api, target.library) == ("langchain", "anthropic"):
+                        found.setdefault(target.origin, set()).add(change.name)
         return found
 
     def _follow(self, module: Module, expr: ast.AST) -> tuple[list[Source], bool]:

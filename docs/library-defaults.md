@@ -56,6 +56,11 @@ Confirmed with a fake key and a transport that answers inside the process:
   a call no longer fails at once, but may run into the time limit.
 - `ChatAnthropic` passes `timeout=None` to its client unless one is set, as `timeout` or
   `default_request_timeout`. A timeout of 0 or less is ignored, and the SDK's 600 s applies.
+- `ChatAnthropic` makes its SDK client when it is first used, not when it is created. A
+  `default_request_timeout` set in between applies, also when it is `None`. One set after the first
+  use has no effect, for sync and async calls alike (confirmed). The model has no field called
+  `timeout`, so `model.timeout = 45` raises `ValueError`. `ChatOpenAI` makes its client at once, so
+  a later `request_timeout` has no effect (confirmed).
 - An `http_client` with a timeout of its own is honoured if the model has none. With `client` or
   `async_client`, the model's own timeout and retries are ignored and those of the client apply.
   Rule 1 then says that the timeout could not be checked.

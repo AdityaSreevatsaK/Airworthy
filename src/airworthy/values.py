@@ -7,12 +7,13 @@ callers leave out.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+import itertools
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 
 from .analysis import (
-    AICall, Binding, FUNCTIONS, Module, Project, SERVER_OPTIONS, State, Target, attr_name, given, is_none, keyword,
-    method_of, setting,
+    AICall, Binding, CHAT_ANTHROPIC_SETTING, FUNCTIONS, Module, Project, SERVER_OPTIONS, State, Target, attr_name,
+    given, is_none, keyword, method_of, setting,
 )
 from .dictionaries import ABSENT, UNSEEN, Dictionaries
 from .passed import Passed
@@ -24,8 +25,12 @@ _TIMEOUT_PACKAGES = {"openai", "groq", "anthropic", "httpx", "httpx2"}
 _LEAVES = (ast.Return, ast.Raise, ast.Continue, ast.Break)
 
 # Settings that clients and models read again for each call, so they can be changed after it is made.
-# LangChain passes timeouts to the client it makes at the start, so changing one later has no effect.
-_CHANGEABLE = {"timeout", "max_retries", "max_tokens", *SERVER_OPTIONS}
+# LangChain passes timeouts to the client it makes at the start, so changing one later has no effect. Only
+# ChatAnthropic makes its client when it is first used, and reads its timeout then, once.
+_CHANGEABLE = {"timeout", "max_retries", "max_tokens", CHAT_ANTHROPIC_SETTING, *SERVER_OPTIONS}
+
+# Expressions that may leave out part of what is written in them.
+_MAY_SKIP = (ast.BoolOp, ast.IfExp, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Compare)
 
 _PLAIN_VALUES = (
     ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp, ast.SetComp, ast.DictComp,
@@ -99,6 +104,7 @@ class Values:
         self._callbacks: dict[Module, set[tuple[ast.AST | None, str]]] = {}
         self._module_options: dict[str | None, list[Assigned]] | None = None
         self._changes: dict[ast.Call, list[tuple[tuple[ast.Call, ...], Assigned]]] | None = None
+        self._first_uses: dict[ast.Call, list[Written]] = {}
         self._calls: dict[ast.AST, Calls | None] = {}
         self._nested = 0
         self._objects: dict[Binding, list[Made | str | None]] = {}
@@ -606,6 +612,7 @@ class Values:
 
     def _in_force(
         self, places: list[Assigned], target: Target, call: AICall | None, made: Option = MISSING,
+        users: Sequence[AICall] = (),
     ) -> tuple[Option, Change | None, Module]:
         """What a list of changes to one setting says about a call, and the one that says it.
 
@@ -621,8 +628,15 @@ class Values:
                 return _UNKNOWN, change, module
         earlier: list[tuple[Module, Change, bool | None]] = []
         next_turn: list[Assigned] = []
+        too_late: set[Change] = set()  # those that may come after the only time the setting is read
         for module, change in places:
             runs = self._runs_before(module, change, target, call)
+            if runs is not False and change.name == CHAT_ANTHROPIC_SETTING:
+                if self._after_first_use(module, change, target, users):
+                    continue
+                if not self._before_first_use(module, change, target, users):
+                    too_late.add(change)
+                    runs = None
             if runs is not False:
                 earlier.append((module, change, runs))
             elif call is not None and self._in_next_turn(places, module, change, target, call):
@@ -630,7 +644,7 @@ class Values:
         # One that another is sure to replace before the call no longer counts.
         left = [
             (module, change, runs) for module, change, runs in earlier
-            if not any(self._replaces(later, (module, change), call) for later in earlier)
+            if not any(self._replaces(later, (module, change), call) for later in earlier if later[1] not in too_late)
         ]
         result, now = nowhere, made
         if left:
@@ -650,23 +664,27 @@ class Values:
     def _changed_to(self, module: Module, change: Change) -> Option:
         if change.value is None:
             return _SET
-        return self.state(module, change.value, timeout=change.name == "timeout")
+        return self.state(module, change.value, timeout=change.name in ("timeout", CHAT_ANTHROPIC_SETTING))
 
     def _replaces(self, later: tuple, earlier: Assigned, call: AICall | None) -> bool:
         """Whether one change is sure to undo another before the call."""
-        module, change, runs = later
+        module, change, _ = later
         other_module, other = earlier
+        reached = call.node if call is not None else None
         function, other_function = module.function(change.holder), other_module.function(other.holder)
         if module is other_module and function is other_function:
-            return _after(change.holder, other.holder) and self._follows(module, change, other.node, call)
+            return _after(change.holder, other.holder) and self._follows(module, change, other.node, reached)
         # Code outside every function does not run between a change in a function and the call after it.
         return (
             other_function is None and function is not None and call is not None and module is call.module
-            and function is module.function(call.node) and self._follows(module, change, call.node, call)
+            and function is module.function(call.node) and self._follows(module, change, call.node, reached)
         )
 
-    def _follows(self, module: Module, change: Change, node: ast.AST, call: AICall | None) -> bool:
-        """Whether a change runs whenever an earlier node does, or a later one in its function is reached."""
+    def _follows(self, module: Module, change: Change, node: ast.AST, reached: ast.AST | None) -> bool:
+        """Whether a change runs whenever an earlier node does, or a later one in its function is reached.
+
+        `reached` is code that is known to run.
+        """
         if change.around is change.node:  # such as `ready and setattr(...)`
             return False
         each: ast.AST = change.node
@@ -677,7 +695,7 @@ class Values:
                 if _inside(module, node, block):
                     # An error part of the way through a `try` can skip the rest of it.
                     skippable = isinstance(parent, ast.Try) and block is parent.body
-                    return not skippable or call is not None and _inside(module, call.node, block)
+                    return not skippable or reached is not None and _inside(module, reached, block)
                 if not isinstance(parent, (ast.With, ast.AsyncWith)):
                     return False
             each = parent
@@ -700,9 +718,91 @@ class Values:
         return bool(loops) and not any(
             other.name == change.name and loops[0] in module.ancestors(other.node)
             and self._runs_before(module, other, target, call) is not False
-            and self._follows(module, other, call.node, call)
+            and self._follows(module, other, call.node, call.node)
             for place, other in places if place is module
         )
+
+    def _before_first_use(self, module: Module, change: Change, target: Target, users: Sequence[AICall]) -> bool:
+        """Whether a change is sure to come before anything uses the model. `users` are the AI calls that do."""
+        assert target.origin is not None
+        function = module.function(change.holder)
+        made_here = target.origin in module.parents and function is module.function(target.origin)
+        made_in = set(module.ancestors(target.origin)) if made_here else set()
+        loops = [
+            each for each in module.ancestors(change.node)
+            if isinstance(each, (ast.For, ast.AsyncFor, ast.While)) and each not in made_in
+        ]
+        elsewhere = False
+        for place, use in self._uses_of(target.origin, users):
+            if place is not module or module.function(use) is not function:
+                if not made_here:
+                    return False
+                elsewhere = True
+                continue
+            if made_here and _after(target.origin, use):
+                continue  # of whatever the name stood for before
+            if not _after(use, change.holder):
+                return False
+            # The code may run again with the same model, so a use that goes round the change may come first.
+            again = not made_here or any(loop in module.ancestors(use) for loop in loops)
+            if again and not self._follows(module, change, use, use):
+                return False
+        # Project code that runs between the two may be what uses it.
+        return not elsewhere or not any(
+            self._names_project_code(node) and module.function(node) is function
+            and _after(node, target.origin) and not _after(node, change.holder)
+            and target.origin not in module.ancestors(node)
+            for node in module.nodes
+        )
+
+    def _after_first_use(self, module: Module, change: Change, target: Target, users: Sequence[AICall]) -> bool:
+        """Whether an AI call before a change in the same function is sure to have used the model, so it has no effect."""
+        function = module.function(change.holder)
+        made_here = target.origin in module.parents and function is module.function(target.origin)
+        for user in users:
+            node = user.node
+            if (
+                user.module is not module or module.function(node) is not function or not _after(change.holder, node)
+                or made_here and not _after(node, target.origin)
+                or not user.target.certain or user.target.also or user.method not in ("invoke", "ainvoke")
+            ):
+                continue
+            inner = list(itertools.takewhile(lambda n: not isinstance(n, ast.stmt), module.ancestors(node)))
+            if user.method == "ainvoke" and not any(isinstance(n, ast.Await) for n in inner[:1]):
+                continue
+            if any(isinstance(n, _MAY_SKIP) for n in inner):
+                continue
+            use = Change(node, node, None, None, module.parents[(node, *inner)[-1]])
+            if self._follows(module, use, change.node, change.node):
+                return True
+        return False
+
+    def _names_project_code(self, node: ast.AST) -> bool:
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            return False
+        name = node.attr if isinstance(node, ast.Attribute) else node.id
+        return name in self.project.functions or name in self.project.classes_named
+
+    def _uses_of(self, origin: ast.Call, users: Sequence[AICall]) -> list[Written]:
+        """Calls that use a model, or that it is handed to, except those that only build on it."""
+        if origin not in self._first_uses:
+            found: list[Written] = [(user.module, user.node) for user in users]
+            origins = {origin, *(user.target.origin for user in users)}  # with the agents built from it
+            for module in self.project.app_modules:
+                for node in module.nodes:
+                    if not isinstance(node, ast.Call) or _change(module, node) is not None:
+                        continue
+                    given = [*node.args, *(k.value for k in node.keywords)]
+                    parts = [part for arg in given for part in ast.walk(arg)]
+                    parts += [node.func.value] if isinstance(node.func, ast.Attribute) else []
+                    if any(
+                        target.origin in origins for part in parts
+                        if isinstance(part, (ast.Name, ast.Attribute, ast.Call, ast.BinOp))
+                        for target in self.project.resolve_any(module, part)
+                    ) and not self.project.resolve_any(module, node):
+                        found.append((module, node))
+            self._first_uses[origin] = found
+        return self._first_uses[origin]
 
     # -- settings changed after a client is made ------------------------------------
 
@@ -730,13 +830,15 @@ class Values:
 
     def later_option(
         self, target: Target, name: str, call: AICall | None = None, made: Option = MISSING,
+        users: Sequence[AICall] = (),
     ) -> tuple[Option, ast.expr | None, Module]:
         """The same as module_option, for `client.timeout = 20`. Without a call, when the client is made.
 
         The second part is the assignment, or the setattr call, that says so. `made` is what the
-        client or model is made with. The option is MISSING if no change applies.
+        client or model is made with, and `users` are all the AI calls that use it, which matter only
+        for CHAT_ANTHROPIC_SETTING. The option is MISSING if no change applies.
         """
-        option, change, module = self._in_force(self.changed(target, name), target, call, made)
+        option, change, module = self._in_force(self.changed(target, name), target, call, made, users)
         return option, change.node if change is not None else None, module
 
     def set_by_unknown_name(self, target: Target, name: str, call: AICall | None = None) -> bool:

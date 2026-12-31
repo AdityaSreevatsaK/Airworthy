@@ -16,8 +16,9 @@ from enum import Enum
 from weakref import WeakKeyDictionary
 
 from .analysis import (
-    AICall, Also, Binding, FUNCTIONS, RUN_METHODS, SDK_TOKEN_OPTIONS, SERVER_OPTIONS, Module, Project, State, Target,
-    _OTHER_PROVIDER, _init_model_library, attr_name, dict_value, is_none, keyword, method_of, not_supported, setting,
+    AICall, Also, Binding, CHAT_ANTHROPIC_SETTING, FUNCTIONS, RUN_METHODS, SDK_TOKEN_OPTIONS, SERVER_OPTIONS, Module,
+    Project, State, Target, _OTHER_PROVIDER, _init_model_library, attr_name, dict_value, is_none, keyword, method_of,
+    not_supported, setting,
 )
 from .deadlines import Deadlines
 from .dictionaries import ABSENT, UNSEEN
@@ -28,7 +29,7 @@ from .loops import Ends, Loop, is_endless, loop_ends, loop_test
 from .values import MISSING, Calls, Option, Values
 
 TIMEOUT = ("timeout", "request_timeout")
-CHAT_ANTHROPIC_TIMEOUT = (*TIMEOUT, "default_request_timeout")
+CHAT_ANTHROPIC_TIMEOUT = (*TIMEOUT, CHAT_ANTHROPIC_SETTING)
 CHAT_TOKENS = ("max_tokens", "max_completion_tokens")
 
 TIMEOUT_SECONDS = {"groq": 30.0}
@@ -91,6 +92,7 @@ _MODULE_TIMEOUT = "openai.timeout is set in code that may not run before this ca
 _STREAMED = "the answer is streamed, so the call is left for you to change"
 _SET_ELSEWHERE = "the value comes from a variable, a Timeout object or a later change, so change it where it is set"
 _SET_LATER = "client.timeout is set in code that may not run before this call"
+_MODEL_LATER = "default_request_timeout is set in code that may not run before the model is first used"
 _LIMIT_LATER = "max_tokens is set in code that may not run before the model is used"
 _SET_BY_NAME = "setattr is given a name worked out as the code runs, so it may change the timeout"
 _LIMIT_BY_NAME = "setattr is given a name worked out as the code runs, so it may change max_tokens"
@@ -355,6 +357,28 @@ def _models_passed_to_agents(project: Project, values: Values) -> Iterator[tuple
                 yield agent, source.target.origin, source.sure and len(sources) == 1
 
 
+def _changed_timeout(
+    values: Values, target: Target, call: AICall | None, users: list[AICall],
+) -> tuple[Option, ast.expr | None, str]:
+    """What later changes say about a timeout, the change that says so, and why it may be unknown."""
+    made, why = _constructor_timeout(values, target) if target.origin is not None else (MISSING, "")
+    name = "timeout"
+    if _is_chat_anthropic(target):
+        if target.origin is None or why == _VIA_CLIENT:
+            return MISSING, None, ""
+        name = CHAT_ANTHROPIC_SETTING
+        if made.state in (State.MISSING, State.NONE):  # both mean that there is no limit
+            made = Option(State.NONE if made.certain else State.UNKNOWN)
+    elif target.api != "sdk":
+        return MISSING, None, ""
+    later, assigned, _ = values.later_option(target, name, call, made, users)
+    if values.set_by_unknown_name(target, name, call):
+        reason = _SET_BY_NAME
+    else:
+        reason = _SET_LATER if name == "timeout" else _MODEL_LATER
+    return replace(later, literal=False), assigned, reason
+
+
 def check_timeouts(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
     findings: list[Finding] = []
     unchecked = _hidden_agent_models(project, 1, values)
@@ -381,6 +405,22 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             possible or none is not None and not none.certain, edit, why_manual,
         ))
 
+    through = _calls_through(project, users)
+    doubted = {(call.target.origin, call) for call in values.passed.unsure}
+    run_elsewhere: set[ast.Call] = set()  # models in an agent that is not seen to run
+    for agent, made, sure in _models_passed_to_agents(project, values):
+        runs = users[agent.origin]
+        through[made] += runs
+        if not runs:
+            run_elsewhere.add(made)
+        if not sure:
+            doubted |= {(made, run) for run in runs}
+
+    def changed_later(target: Target, call: AICall | None = None) -> tuple[Option, ast.expr | None, str]:
+        origin = target.origin
+        everyone = [*users.get(origin, ()), *through.get(origin, ())] if origin is not None else []
+        return _changed_timeout(values, target, call, everyone)
+
     given: dict[AICall, tuple[Option, ast.expr | None]] = {}
     reasons: dict[AICall, str] = {}
     for call in ai_calls:
@@ -392,38 +432,42 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         reasons[call] = _VIA_KWARGS
         if limited[call] is None and given[call][0].state is not State.SET:
             given[call], reasons[call] = (Option(State.UNKNOWN), None), _MAYBE_LIMITED
-        if call.target.api == "sdk" and given[call][0].state is State.MISSING:
-            made = _constructor_timeout(values, call.target)[0] if call.target.origin is not None else MISSING
-            later, assigned, _ = values.later_option(call.target, "timeout", call, made)
+        if given[call][0].state is State.MISSING:
+            later, assigned, reason = changed_later(call.target, call)
             if later.state is not State.MISSING:
-                given[call] = replace(later, literal=False), assigned
-                by_name = values.set_by_unknown_name(call.target, "timeout", call)
-                reasons[call] = _SET_BY_NAME if by_name else _SET_LATER
+                given[call], reasons[call] = (later, assigned), reason
 
-    through = _calls_through(project, users)
-    doubted = {(call.target.origin, call) for call in values.passed.unsure}
-    run_elsewhere: set[ast.Call] = set()  # models in an agent that is not seen to run
-    for agent, made, sure in _models_passed_to_agents(project, values):
-        runs = users[agent.origin]
-        through[made] += runs
-        if not runs:
-            run_elsewhere.add(made)
-        if not sure:
-            doubted |= {(made, run) for run in runs}
+    judged: set[ast.expr] = set()  # one with_options(timeout=None) can apply to many calls
     for target in project.constructors:
         assert target.origin is not None and target.module is not None
         option, reason = _constructor_timeout(values, target)
         direct = users[target.origin]
+        in_agents: dict[AICall, State] = {}
+        why = {c: reasons[c] for c in direct}
+        for call in through.get(target.origin, ()):
+            # Only a limit around an agent's run, or a change to the model, says anything about the model inside it.
+            in_agents[call] = State.SET
+            if call not in covered:
+                later, assigned, why[call] = changed_later(target, call)
+                in_agents[call] = later.state
+                if later.state is State.NONE and assigned is not None and assigned not in judged:
+                    judged.add(assigned)
+                    home = values.home(target.module, assigned)
+                    add(home, assigned, target, later, (target.origin, call) in doubted)
         if option.state is State.SET:
             # The limit it is made with does not count where setattr or a later change may have replaced it.
             unchecked += [
-                Unchecked(1, c.module.rel, c.node.lineno, reasons[c]) for c in direct
-                if reasons[c] == _SET_BY_NAME or reasons[c] == _SET_LATER and given[c][0].state is State.UNKNOWN
+                Unchecked(1, c.module.rel, c.node.lineno, why[c]) for c in direct
+                if why[c] == _SET_BY_NAME
+                or why[c] in (_SET_LATER, _MODEL_LATER) and given[c][0].state is State.UNKNOWN
+            ]
+            unchecked += [
+                Unchecked(1, c.module.rel, c.node.lineno, why[c])
+                for c, state in in_agents.items() if state is State.UNKNOWN
             ]
             continue
         calls = {c: given[c][0].state for c in direct}
-        # Only a limit around an agent's run says anything about the model inside it.
-        calls |= {c: State.SET if c in covered else State.MISSING for c in through.get(target.origin, ())}
+        calls |= in_agents
         hidden = [c for c, s in calls.items() if s is State.UNKNOWN]
         limits_all = bool(calls) and State.MISSING not in calls.values() and target.origin not in run_elsewhere
         if limits_all and not hidden:
@@ -432,22 +476,30 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, reason))
             continue
         if limits_all:
-            unchecked += [Unchecked(1, c.module.rel, c.node.lineno, reasons[c]) for c in hidden]
+            unchecked += [Unchecked(1, c.module.rel, c.node.lineno, why[c]) for c in hidden]
             continue
-        if not calls and target.api == "sdk":  # used somewhere out of sight
-            later = values.later_option(target, "timeout")[0].state
-            if later is State.UNKNOWN:
-                reason = _SET_BY_NAME if values.set_by_unknown_name(target, "timeout") else _SET_LATER
+        manual = _why_unsure(target)
+        if State.MISSING not in calls.values():  # used somewhere out of sight
+            later, _, reason = changed_later(target)
+            if later.state is State.UNKNOWN:
                 unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, reason))
-            if later in (State.SET, State.UNKNOWN):
+            if later.state in (State.SET, State.UNKNOWN):
+                unchecked += [Unchecked(1, c.module.rel, c.node.lineno, why[c]) for c in hidden]
                 continue
+            if later.state is State.NONE:
+                manual = manual or _SET_ELSEWHERE  # a limit added here would be replaced
+        by_parameter = _is_chat_anthropic(target) and bool(
+            values.passed.changed_later.get(target.origin, set()) & {CHAT_ANTHROPIC_SETTING, None}
+        )
+        if by_parameter:  # it may be given a limit there, or lose the one added here
+            manual = manual or _SET_ELSEWHERE
         # With no call that is known to use it, each call may set its own limit.
         missing = [c for c, s in calls.items() if s is State.MISSING]
         sometimes = not option.certain or bool(calls) and not any(
             given[c][0].certain and (target.origin, c) not in doubted for c in missing
         )
         add(target.module, target.origin, target, option if option.state is State.NONE else None,
-            not target.certain or not calls or sometimes, _why_unsure(target),
+            not target.certain or not calls or sometimes or by_parameter, manual,
             tuple(c for c in direct if calls[c] is State.MISSING))
 
     for agent in project.agents:
@@ -457,7 +509,6 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             if not (runs and covered.issuperset(runs)):
                 add(agent.module, agent.origin, replace(agent, api="langchain"), None, False, _NAMED_MODEL)
 
-    judged: set[ast.expr] = set()  # one with_options(timeout=None) can apply to many calls
     for call in ai_calls:
         if call.target.api not in ("sdk", "langchain"):
             continue

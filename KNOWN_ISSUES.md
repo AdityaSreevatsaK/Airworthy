@@ -1,10 +1,12 @@
 # Known issues and status
 
-Last updated 30 December 2026.
+Last updated 31 December 2026.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 694 tests pass. The acceptance set, 25 scan cases and 16 fix cases, passed on
-the version of 25 December 2026. It has not been run on this version.
+the tidy app), and all 714 tests pass. The original acceptance set was not found, so it was rebuilt
+on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
+baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
+pass.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
 the project's own tests afterwards.
@@ -126,6 +128,20 @@ Settings changed after a client or model is made:
   "could not be checked".
 - In a loop, a change written after the call counts for the next time round. A function that is
   called again, and changes a shared client after its call, is not seen that way.
+- `ChatAnthropic` reads `default_request_timeout` once, when it is first used, so a change after that
+  has no effect. A change counts only if it is sure to come before the first use. Otherwise the
+  timeout is listed as "could not be checked", even where the order is plain to a reader:
+  - after a call that is handed the model, such as `print(model)`, or an earlier AI call in the same
+    function that may be skipped or is streamed
+  - in a different function from the one that makes the model, if other functions use it, as when
+    `main()` sets it and then calls `ask()`
+  - after a call in a loop.
+- If a project function changes `default_request_timeout` on a `ChatAnthropic` it is given, a missing
+  limit where the model is made is "possible", and the change itself is not looked at. A limit that
+  such a function takes away is missed.
+- `model.timeout = 45` on a `ChatAnthropic` is ignored. The library raises `ValueError` for it.
+- `object.__setattr__(model, "default_request_timeout", None)` on a `ChatAnthropic` whose
+  `http_client` has a timeout is reported, although the timeout of the `http_client` still applies.
 - If the name given to `setattr` is worked out as the code runs, the timeout or answer length limit
   that it may change is listed as "could not be checked".
 
