@@ -532,6 +532,13 @@ class Module:
                 found.add(self.binding(node))
         return found - {None}
 
+    @cached_property
+    def captured(self) -> set[str]:
+        """Names that `except ... as x` or a `case` pattern fills in, which are not kept as bindings."""
+        kinds = (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+        found = {n.name for n in self.nodes if isinstance(n, kinds)}
+        return found | {n.rest for n in self.nodes if isinstance(n, ast.MatchMapping)}
+
     def method(self, expr: ast.AST) -> ast.AST | None:
         """The function behind `self.name`, when the same class defines it."""
         owner = self.owner(expr)
@@ -993,6 +1000,9 @@ _NEVER_CLIENTS = (
     ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp, ast.SetComp,
     ast.DictComp, ast.GeneratorExp, ast.Compare, ast.Lambda,
 )
+_NOT_OURS = "an object that is not from a class of the project"
+# Class decorators that leave the methods written in the class as they are.
+_PLAIN_CLASS_DECORATORS = {"dataclass", "final", "runtime_checkable", "total_ordering"}
 _TYPE_WORDS = {"typing", "t", "Optional", "Union", "Annotated", "Final", "ClassVar"}
 _PLAIN_TYPES = {"str", "int", "float", "bool", "bytes", "dict", "list", "tuple", "set", "Dict", "List"}
 # Base classes, and metaclasses, that give their classes no client, and the packages they come from.
@@ -1048,6 +1058,8 @@ class Project:
         self._answers_for: dict[str, dict[tuple, _Found]] = defaultdict(dict)
         self._base_classes: dict[ast.ClassDef, list[tuple[Module, ast.AST] | None]] = {}
         self._provided: dict[tuple[ast.ClassDef, str], list[_Provider]] = {}
+        self._runs: dict[ast.expr, set[ast.AST | str | None]] = {}  # the methods that each call may run
+        self._runs_below: dict[tuple[ast.ClassDef, str], set[ast.AST | None]] = {}
         self._graphs: dict[Binding | ast.AST, Module | None] = {}  # where each StateGraph is made
         # Answers kept by the rules in call_rules.py, so that shared code is judged once.
         self.caller_handling: dict[tuple[ast.AST, int], int] = {}
@@ -2568,6 +2580,156 @@ class Project:
         methods = [(m, f, True) for m, f in self.functions[func.attr] if isinstance(m.scope(f), ast.ClassDef)]
         return methods or None
 
+    def runs_method(self, module: Module, func: ast.expr, method: ast.AST) -> bool | None:
+        """Whether a call of `x.name` runs this method, and not another with its name. None if unsure."""
+        if func not in self._runs:
+            self._runs[func] = self._methods_of_call(module, func)
+        run = self._runs[func]
+        if run == {method}:
+            return True
+        return None if None in run or method in run else False
+
+    def _methods_of_call(self, module: Module, func: ast.expr) -> set[ast.AST | str | None]:
+        """What _methods_run gives for a call of `x.name`, also if it is `super().name` or a function in a file."""
+        found = self.find_function(module, func)
+        if found is not None:
+            return {found[1]}
+        if not isinstance(func, ast.Attribute):
+            return {None}
+        if _follows_super(func):
+            around, given = class_around(module, func), func.value.args
+            if around is not None and given and _last_name(given[0]) != around.name:
+                around = None  # super(Other, self) starts from another class
+            return {self._method_run(around, func.attr, inherited=True)} if around is not None else {None}
+        return self._methods_run(module, func.value, func.attr)
+
+    def _methods_run(self, module: Module, holder: ast.expr, name: str) -> set[ast.AST | str | None]:
+        """The methods that `holder.name()` may run, with _NOT_OURS for an object that is not from the project.
+
+        None stands for something out of sight. A subclass may stand in for the class of `self` or of an
+        annotation, but not for one that is called to make the object.
+        """
+        run: set[ast.AST | str | None] = set()
+        pending: list[tuple[Module, ast.AST]] = [(module, holder)]
+        seen: set[ast.AST] = set()
+        while pending and len(seen) < _MAX_BASES:
+            near, value = pending.pop()
+            if value in seen:
+                continue
+            seen.add(value)
+            around = _around_self(near, value)
+            made = isinstance(value, ast.Call)
+            maker = value.func if made else value
+            if isinstance(near.parents.get(value), ast.withitem) or _is_other_self(near, value):
+                run.add(None)  # `with Model() as m` gives what the class's __enter__ returns
+            elif value in near.annotations:
+                owner = self._declared_class(near, value)
+                run |= self._methods_below(owner, name) if owner is not None else {None}
+            elif around is not None:
+                run |= self._methods_below(around, name)
+            elif isinstance(value, _NEVER_CLIENTS):
+                run.add(_NOT_OURS)
+            elif (place := self._find(near, maker, classes=True)) is not None:
+                known = not self._is_renamed(*place) and not (made and self._may_make_another(place[1]))
+                run.add(self._method_run(place[1], name) if known else None)
+            elif made:
+                # One that is given something, as in `Retrying(model)`, may pass the call on to it.
+                foreign = self._is_foreign(near, maker) and _last_name(maker)[:1].isupper()
+                run.add(_NOT_OURS if foreign and not value.args and not value.keywords else None)
+            else:
+                imported = [self._imported_binding(near, o) for o in near.origins(value)]
+                bindings = [b for b in [near.binding(value), *imported] if b is not None]
+                hidden = near.partly_hidden(value) or _last_name(value) in near.captured
+                if not bindings or None in imported or hidden or any(map(self._may_be_replaced, bindings)):
+                    run.add(None)
+                pending += [(b.module, v) for b in bindings for v in b.values if not is_none(v)]
+        return run | {None} if pending or not run else run
+
+    def _is_renamed(self, module: Module, owner: ast.ClassDef) -> bool:
+        """Whether the name of a class may stand for something else by the time it is used."""
+        scope = module.scope(owner)
+        return module.binding_in(scope, owner.name) is not None or (scope, owner.name) in self.set_from_outside
+
+    def _may_make_another(self, owner: ast.ClassDef) -> bool:
+        """Whether calling a class may give an object of another one, through `__new__` or a metaclass."""
+        return any(
+            method_of(each, "__new__") is not None
+            or any(k.arg == "metaclass" and not self._is_plain(self.classes[each], k.value) for k in each.keywords)
+            for each in self._line(owner)
+        )
+
+    def _may_be_replaced(self, binding: Binding) -> bool:
+        """Whether a name or `self.x` may get a value from a subclass or from code elsewhere."""
+        module, scope, name = binding.module, binding.scope, binding.name
+        if any((scope, name) in keys for keys in (self.set_from_outside, module.opaque, module.shared, module.sharers)):
+            return True
+        return isinstance(scope, ast.ClassDef) and self._others(scope, name.removeprefix("self.")) != ([], False)
+
+    def _declared_class(self, module: Module, annotation: ast.AST) -> ast.ClassDef | None:
+        """The one project class that an annotation allows, as in `Model` or `Model | None`."""
+        spec = module.parents.get(module.parents[annotation])
+        if module.parents[annotation] in (getattr(spec, "vararg", None), getattr(spec, "kwarg", None)):
+            return None  # it is about each argument, and the name holds all of them
+        options, owners = [annotation], set()
+        while options:
+            part = options.pop()
+            if isinstance(part, ast.BinOp):
+                options += [part.left, part.right]
+            elif isinstance(part, ast.Subscript) and _last_name(part.value) == "Optional":
+                options.append(part.slice)
+            elif not is_none(part):
+                place = self._find(module, part, classes=True)
+                owners.add(place[1] if place is not None else None)
+        owner = owners.pop() if len(owners) == 1 else None
+        if owner is None or self._is_renamed(self.classes[owner], owner):
+            return None
+        bases = [b.value if isinstance(b, ast.Subscript) else b for b in owner.bases]
+        # Any class may satisfy a protocol without naming it.
+        return None if any(_last_name(b) == "Protocol" for b in bases) else owner
+
+    def _methods_below(self, owner: ast.ClassDef, name: str) -> set[ast.AST | None]:
+        """The methods that `x.name()` runs for objects of a class and of those based on it."""
+        key = owner, name
+        if key not in self._runs_below:
+            run = {self._method_run(each, name) for each in _reach({owner}, self._below)}
+            # A class whose base is not known may be based on this one.
+            loose = self._loose_classes.intersection(self._giving.get(name, ()))
+            self._runs_below[key] = run | {None} if loose else run
+        return self._runs_below[key]
+
+    def _method_run(self, owner: ast.ClassDef, name: str, inherited: bool = False) -> ast.AST | None:
+        """The method that an object of exactly this class runs, or None if that is not certain.
+
+        `inherited` leaves out the class's own method, as `super()` does.
+        """
+        if inherited and any(len(self._above[each]) > 1 for each in _reach({owner}, self._below)):
+            return None  # another base of a subclass may come next
+        own = not inherited and ((owner, name) in self.classes[owner].defined or self._gives(owner, name))
+        homes = [owner] if own else [place[1] for place in self._providers(owner, name)]
+        if len(homes) != 1:
+            return None
+        home = homes[0]
+        module = self.classes[home]
+        methods = module.defined.get((home, name), [])
+        line = self._line(owner)
+        between = line - self._line(home)
+        if (
+            len(methods) != 1 or home is not owner and between & self._open_classes
+            or any(self._may_hide_method(each, name) for each in line)
+            or any(_last_name(d) not in _PLAIN_CLASS_DECORATORS for each in between | {owner, home}
+                   for d in (getattr(d, "func", d) for d in each.decorator_list))
+            or any(classes is None or classes & line for key in (name, None)
+                   for _, _, classes in self._given_later.get(key, ()))
+        ):
+            return None
+        return methods[0]
+
+    def _may_hide_method(self, owner: ast.ClassDef, name: str) -> bool:
+        """Whether a class, or code elsewhere, gives its objects a value under the name of a method."""
+        module, key = self.classes[owner], (owner, "self." + name)
+        hidden = {key, (owner, name)} & module.opaque
+        return bool(hidden) or module.binding_in(*key) is not None or key in self.set_from_outside
+
 
 def _as_attribute(scope: ast.AST, name: str) -> tuple[ast.AST, str]:
     """A name in a class body is read as `self.name`."""
@@ -2917,6 +3079,21 @@ def _around_self(module: Module, expr: ast.AST) -> ast.ClassDef | None:
         expr = expr.value
     is_self = isinstance(expr, ast.Name) and expr.id in ("self", "cls")
     return class_around(module, expr) if is_self else None
+
+
+def _is_other_self(module: Module, expr: ast.AST) -> bool:
+    """Whether the `self` or `cls` in `self`, `self.x` or `type(self)` may not be the object that a method is on."""
+    while isinstance(expr, ast.Attribute) or isinstance(expr, ast.Call) and attr_name(expr) == "type" and expr.args:
+        expr = expr.value if isinstance(expr, ast.Attribute) else expr.args[0]
+    if not isinstance(expr, ast.Name) or expr.id not in ("self", "cls"):
+        return False
+    binding = module.binding(expr)
+    method = binding.scope if binding is not None else None
+    if not isinstance(method, FUNCTIONS) or not isinstance(module.scope(method), ast.ClassDef):
+        return True
+    first = [*method.args.posonlyargs, *method.args.args][:1]
+    static = any(_last_name(d) == "staticmethod" for d in method.decorator_list)
+    return static or len(binding.values) != 1 or module.partly_hidden(expr) or [a.arg for a in first] != [expr.id]
 
 
 def _follows_super(expr: ast.AST) -> bool:

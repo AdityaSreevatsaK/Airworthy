@@ -1,9 +1,9 @@
 # Known issues and status
 
-Last updated 31 December 2026.
+Last updated 1 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 728 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 743 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
 baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
 pass.
@@ -180,9 +180,25 @@ Rules:
   generator expression in any decorated function, even one that is used up before the function ends.
   Errors handled inside the nodes of a LangGraph graph are not credited to `graph.invoke(...)`, so
   that call is still reported. An AI call in a node stays "possible" even if errors are caught where
-  the graph is run. A call to a method that a subclass overrides, as in `Scripted().chat()`, counts
-  as a caller of the base class's method, so the finding can stay "possible" although every real
-  caller catches the error.
+  the graph is run.
+  If a method shares its name with another function or method in the project, its callers count only
+  where the code shows which class the object is from. The finding stays "possible", although every
+  real caller may catch the error, if a call with that name that does not catch it is on:
+  - `self`, or a parameter annotated with a base class, when a subclass has its own version of the
+    method
+  - an object from a function, a loop, a `with` block, a container or an unannotated parameter, or
+    a name that may hold objects of two classes.
+
+  It also stays "possible" if no call is plainly on the right class, if a method with that name is
+  handed to other code, as in `Thread(target=model.send)`, or looked up by its name, as in
+  `getattr(model, "send")`, and for methods that Python runs itself, such as `__init__`. So it does
+  if the class may not run the method as written, as with a decorator on the class other than
+  `dataclass`, or a base class that sets an attribute with the method's name. A coroutine or stream
+  that such a method returns is not followed to its callers.
+
+  Two rare changes are not seen, so a finding can be wrong: a method replaced on an object of unknown
+  class, by a `lambda` or by `setattr` with a name worked out as the code runs, and a method that one
+  class takes from another, as in `go = Mailer.go`.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
   `logger.warn(...)` does not count. Logging inside the nodes of a LangGraph graph is not credited
   to `graph.invoke(...)`, so that call is still reported. Tracing that is switched on once for a

@@ -17,8 +17,8 @@ from weakref import WeakKeyDictionary
 
 from .analysis import (
     AICall, Also, Binding, CHAT_ANTHROPIC_SETTING, FUNCTIONS, RUN_METHODS, SDK_TOKEN_OPTIONS, SERVER_OPTIONS, Module,
-    Project, State, Target, _OTHER_PROVIDER, _init_model_library, attr_name, dict_value, is_none, keyword, method_of,
-    not_supported, setting,
+    Project, State, Target, _OTHER_PROVIDER, _init_model_library, attr_name, dict_value, is_none, keyword, literal_text,
+    method_of, not_supported, setting,
 )
 from .deadlines import Deadlines
 from .dictionaries import ABSENT, UNSEEN
@@ -986,12 +986,29 @@ def _caller_handling(values: Values, module: Module, function: ast.AST, depth: i
 def _callers(values: Values, module: Module, function: ast.AST) -> Calls | None:
     """The calls of a project function, also if another has its name but every call shows which one it means."""
     calls = values.calls_of(function, decorated=True)
+    if calls is None and isinstance(module.scope(function), ast.ClassDef):
+        return _method_callers(values.project, function)
     if calls is not None or module.scope(function) is not module.tree:
         return calls
     found = [(m, c, values.project.find_function(m, c.func)) for m, c in values.project.callers.get(function.name, ())]
     if any(target is None for _, _, target in found):
         return None
     return Calls(tuple((m, c) for m, c, target in found if target[1] is function))
+
+
+def _method_callers(project: Project, method: ast.AST) -> Calls | None:
+    """The calls of a method that shares its name, sorted by what the code shows about the object each is on."""
+    name = method.name
+    by_name = any(len(c.args) > 1 and literal_text(c.args[1]) == name for _, c in project.callers.get("getattr", ()))
+    # Python itself runs methods such as __init__ and __call__, and other code those that are handed to it.
+    if name.startswith("__") and name.endswith("__") or by_name or name in project._passed_on:
+        return None  # not every caller can be seen
+    known, possible = [], []
+    for module, call in project.callers.get(name, ()):
+        sure = project.runs_method(module, call.func, method)
+        if sure is not False:
+            (known if sure else possible).append((module, call))
+    return Calls(tuple(known), tuple(possible))
 
 
 def _comes_back(module: Module, call: ast.Call, function: ast.AST, when: When) -> bool:
