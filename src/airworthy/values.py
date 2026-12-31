@@ -648,7 +648,7 @@ class Values:
         ]
         result, now = nowhere, made
         if left:
-            options = [self._changed_to(module, change) for module, change, _ in left]
+            options = [self.changed_to(module, change) for module, change, _ in left]
             states = {option.state for option in options}
             if not any(runs for _, _, runs in earlier):
                 states.add(made.state)
@@ -657,11 +657,12 @@ class Values:
             result = now, left[chosen][1], left[chosen][0]
         # In a loop, a change after the call is in force the next time round. It can only take a limit away.
         for module, change in next_turn:
-            if now.state is State.SET and self._changed_to(module, change).state is State.NONE:
+            if now.state is State.SET and self.changed_to(module, change).state is State.NONE:
                 return _UNKNOWN, change, module
         return result
 
-    def _changed_to(self, module: Module, change: Change) -> Option:
+    def changed_to(self, module: Module, change: Change) -> Option:
+        """What a setting is after a change."""
         if change.value is None:
             return _SET
         return self.state(module, change.value, timeout=change.name in ("timeout", CHAT_ANTHROPIC_SETTING))

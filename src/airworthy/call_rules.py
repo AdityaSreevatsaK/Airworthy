@@ -297,6 +297,13 @@ def _timeout_names(target: Target) -> tuple[str, ...]:
     return CHAT_ANTHROPIC_TIMEOUT if _is_chat_anthropic(target) else TIMEOUT
 
 
+def _timeout_setting(target: Target) -> str:
+    """The attribute that changes the timeout after a client or model is made, or "" if none does."""
+    if _is_chat_anthropic(target):
+        return CHAT_ANTHROPIC_SETTING
+    return "timeout" if target.api == "sdk" else ""
+
+
 def _constructor_timeout(values: Values, target: Target) -> tuple[Option, str]:
     """The timeout given to a client, and why it is unknown if it is."""
     assert target.origin is not None and target.module is not None
@@ -362,16 +369,17 @@ def _changed_timeout(
 ) -> tuple[Option, ast.expr | None, str]:
     """What later changes say about a timeout, the change that says so, and why it may be unknown."""
     made, why = _constructor_timeout(values, target) if target.origin is not None else (MISSING, "")
-    name = "timeout"
+    name = _timeout_setting(target)
     if _is_chat_anthropic(target):
         if target.origin is None or why == _VIA_CLIENT:
             return MISSING, None, ""
-        name = CHAT_ANTHROPIC_SETTING
         if made.state in (State.MISSING, State.NONE):  # both mean that there is no limit
             made = Option(State.NONE if made.certain else State.UNKNOWN)
-    elif target.api != "sdk":
+    elif not name:
         return MISSING, None, ""
     later, assigned, _ = values.later_option(target, name, call, made, users)
+    if later.state is State.NONE and any(s is not State.NONE for *_, s in values.passed.changes(target, name)):
+        later = replace(later, certain=False)  # a function that is given the client may set a limit after all
     if values.set_by_unknown_name(target, name, call):
         reason = _SET_BY_NAME
     else:
@@ -422,6 +430,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         return _changed_timeout(values, target, call, everyone)
 
     given: dict[AICall, tuple[Option, ast.expr | None]] = {}
+    by_client: set[AICall] = set()  # those with no limit of their own
     reasons: dict[AICall, str] = {}
     for call in ai_calls:
         layers = [c for c in call.settings if c is not call.target.origin]
@@ -433,10 +442,12 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         if limited[call] is None and given[call][0].state is not State.SET:
             given[call], reasons[call] = (Option(State.UNKNOWN), None), _MAYBE_LIMITED
         if given[call][0].state is State.MISSING:
+            by_client.add(call)
             later, assigned, reason = changed_later(call.target, call)
             if later.state is not State.MISSING:
                 given[call], reasons[call] = (later, assigned), reason
 
+    exposed: list[tuple[Target, AICall]] = []  # calls that have a limit only as long as their client keeps it
     judged: set[ast.expr] = set()  # one with_options(timeout=None) can apply to many calls
     for target in project.constructors:
         assert target.origin is not None and target.module is not None
@@ -454,6 +465,15 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                     judged.add(assigned)
                     home = values.home(target.module, assigned)
                     add(home, assigned, target, later, (target.origin, call) in doubted)
+        calls = {c: given[c][0].state for c in direct}
+        calls |= in_agents
+        limits_all = bool(calls) and State.MISSING not in calls.values() and target.origin not in run_elsewhere
+        if option.state is State.SET or limits_all:
+            exposed += [(c.target, c) for c in direct if c in by_client and calls[c] in (State.SET, State.MISSING)]
+            exposed += [
+                (target, c) for c, state in in_agents.items()
+                if c not in covered and state in (State.SET, State.MISSING)
+            ]
         if option.state is State.SET:
             # The limit it is made with does not count where setattr or a later change may have replaced it.
             unchecked += [
@@ -466,10 +486,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 for c, state in in_agents.items() if state is State.UNKNOWN
             ]
             continue
-        calls = {c: given[c][0].state for c in direct}
-        calls |= in_agents
         hidden = [c for c, s in calls.items() if s is State.UNKNOWN]
-        limits_all = bool(calls) and State.MISSING not in calls.values() and target.origin not in run_elsewhere
         if limits_all and not hidden:
             continue
         if option.state is State.UNKNOWN:
@@ -488,9 +505,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 continue
             if later.state is State.NONE:
                 manual = manual or _SET_ELSEWHERE  # a limit added here would be replaced
-        by_parameter = _is_chat_anthropic(target) and bool(
-            values.passed.changed_later.get(target.origin, set()) & {CHAT_ANTHROPIC_SETTING, None}
-        )
+        by_parameter = any(values.passed.changes(t, _timeout_setting(t)) for t in (target, *(c.target for c in direct)))
         if by_parameter:  # it may be given a limit there, or lose the one added here
             manual = manual or _SET_ELSEWHERE
         # With no call that is known to use it, each call may set its own limit.
@@ -537,6 +552,17 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         else:
             reason = reasons[call] if call.target.certain or limited[call] is None else _why_untraced(call.target)
             unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, reason))
+
+    # Whether a function that is given the client takes the limit away before or after the call is not followed.
+    for target, call in exposed:
+        for module, change, state in values.passed.changes(target, _timeout_setting(target)):
+            if state is State.NONE and change.node not in judged:
+                judged.add(change.node)
+                add(module, change.node, target, Option(State.NONE, certain=False, literal=False), True)
+            elif state is State.UNKNOWN:
+                reason = _MODEL_LATER if _is_chat_anthropic(target) else _SET_LATER
+                reason = _SET_BY_NAME if change.name is None else reason
+                unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, reason))
     return findings, unchecked
 
 
