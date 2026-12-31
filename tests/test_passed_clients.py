@@ -65,3 +65,41 @@ def test_a_client_that_may_be_out_of_sight_stays_unchecked(timeouts, code):
 def test_a_model_passed_to_an_agent_is_not_covered_by_limits_on_other_calls(tmp_path):
     (tmp_path / "app.py").write_text(AGENT + "plain.invoke(q, max_tokens=5)\nmake(plain)\n", encoding="utf-8")
     assert [f.line for f in scan(tmp_path).findings if f.rule_id == 3] == [3]
+
+
+SET, UNSET = ("def configure(client):\n    client.timeout = %s\n" % value for value in (45, None))
+MADE, MADE_LIMITED = "client = OpenAI()\n", "client = OpenAI(timeout=5)\n"
+CLAUDE = "from langchain_anthropic import ChatAnthropic\n"
+UNSET_CLAUDE = "def configure(m):\n    m.default_request_timeout = None\nllm = ChatAnthropic(model='c', timeout=5)\n"
+
+
+@pytest.mark.parametrize("code, line, possible, editable", [
+    (SET + MADE + "configure(client)\n" + CALL, 4, True, False),
+    (SET + MADE + CALL + "configure(client=client)\n", 4, True, False),
+    ("@log\n" + SET + MADE + "configure(client)\n" + CALL, 5, True, False),
+    (SET + MADE + "Thread(target=configure, args=(client,)).start()\n" + CALL, 4, True, False),
+    (SET.replace("    ", "    client = client or OpenAI(timeout=3)\n    ") + MADE + "configure(client)\n" + CALL, 5, True, False),
+    (SET + MADE + "client.timeout = None\nconfigure(client)\n" + CALL, 5, True, False),
+    # The limit is taken away.
+    (UNSET + MADE_LIMITED + "configure(client)\n" + CALL, 3, True, False),
+    (UNSET + MADE + "client.timeout = 5\nconfigure(client)\n" + CALL, 3, True, False),
+    (CLAUDE + UNSET_CLAUDE + "configure(llm)\nllm.invoke('x')\n", 4, True, False),
+    # The client itself is not changed.
+    (SET.replace("client.timeout", "print(client); other.timeout") + MADE + "configure(client)\n" + CALL, 4, False, True),
+    (SET + MADE + "configure(client.with_options(max_retries=1))\n" + CALL, 4, False, True),
+    (UNSET + MADE_LIMITED + "configure(client)\n" + CALL.replace("max_tokens", "timeout=5, max_tokens"), None, None, None),
+])
+def test_a_function_that_changes_the_timeout_of_a_client_leaves_doubt(tmp_path, code, line, possible, editable):
+    (tmp_path / "app.py").write_text("from openai import OpenAI\n" + code, encoding="utf-8")
+    found = [(f.line, f.possible, f.edit is not None) for f in scan(tmp_path).findings if f.rule_id == 1]
+    assert found == ([(line, possible, editable)] if line else [])
+
+
+@pytest.mark.parametrize("other, certain", [("client.timeout = 45", False), ("print(client)", True)])
+def test_a_function_is_told_from_another_with_the_same_name(tmp_path, other, certain):
+    (tmp_path / "setup.py").write_text(f"def configure(client):\n    {other}\n", encoding="utf-8")
+    (tmp_path / "unused.py").write_text(SET, encoding="utf-8")
+    app = "from openai import OpenAI\nfrom setup import configure\n" + MADE + "configure(client)\n" + CALL
+    (tmp_path / "app.py").write_text(app, encoding="utf-8")
+    found = [f for f in scan(tmp_path).findings if f.rule_id == 1]
+    assert [(f.possible, f.edit is not None) for f in found] == [(not certain, certain)]
