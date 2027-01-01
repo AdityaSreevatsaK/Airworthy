@@ -10,6 +10,7 @@ import re
 import stat
 import tempfile
 import time
+import tokenize
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from libcst.metadata import MetadataWrapper, PositionProvider
 from .analysis import FUNCTIONS, LOG_WRAPPERS, Module, Project
 from .findings import Edit, Finding, FixKind
 from .layout import HELPER_NAME, HelperPlace, place_helper
+from .privacy import hide_in_source
 from .scanner import ScanResult
 from .source import SourceFile, check_compiles
 
@@ -380,6 +382,70 @@ def diff(before: str, after: str, name: str) -> str:
 
 def _lines(text: str) -> list[str]:
     return re.split(r"\r\n|\r|\n", text) if text else []
+
+
+def safe_diff(result: ScanResult, before: str, after: str, name: str) -> str:
+    """The only way to show scanned code. Secrets and personal data are masked before the two texts are compared.
+
+    Masking a finished diff is not enough: it holds the source spelling, with escapes and line
+    breaks, and perhaps only part of a secret. The name must be safe to show already.
+    """
+    try:
+        shown_before, hidden_before = hide_in_source(before, result.secrets)
+        shown_after, hidden_after = hide_in_source(after, result.secrets)
+    except (SyntaxError, tokenize.TokenError, ValueError, RecursionError, MemoryError) as exc:
+        raise FixError("the change could not be shown without the risk of showing a secret") from exc
+    if hidden_before != hidden_after:
+        raise FixError("part of the change is inside hidden text that may hold a secret, so make it by hand")
+    return result.clean(diff(shown_before, shown_after, name))
+
+
+# -- what would be offered ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Offers:
+    """Which findings `airworthy fix` would offer to change, and why it would not offer the others."""
+
+    easy: frozenset[Finding] = frozenset()
+    reasons: dict[Finding, str] = field(default_factory=dict)
+
+
+def find_offers(result: ScanResult) -> Offers:
+    """Works the changes out as `airworthy fix` does, and writes nothing."""
+    if not any(f.edit for f in result.findings):
+        return Offers()
+    try:
+        return _offers(result, make_plan(result))
+    except Exception:
+        # The report must still be made, and it must not promise a change that could not be worked out.
+        return Offers()
+
+
+def _offers(result: ScanResult, plan: Plan) -> Offers:
+    refused: dict[tuple[str, FixKind], str] = {}
+    for file in plan.files:
+        for kind in file.edits:
+            try:
+                safe_diff(result, file.source.text, render(file, {kind}), "")
+            except FixError as exc:
+                refused[file.source.rel, kind] = str(exc)
+    reasons = {finding: _shareable(reason) for finding, reason in plan.manual}
+    easy = set()
+    for finding in result.findings:
+        if finding.edit is None or finding in reasons:
+            continue
+        reason = refused.get((finding.file, finding.edit.kind), "")
+        if reason:
+            reasons[finding] = reason
+        else:
+            easy.add(finding)
+    return Offers(frozenset(easy), reasons)
+
+
+def _shareable(reason: str) -> str:
+    """A report may be passed on, so it must not show where Airworthy is installed."""
+    return reason.replace(str(_TEMPLATE), f"the {HELPER_NAME}.py that comes with Airworthy")
 
 
 # -- writing --------------------------------------------------------------------

@@ -107,6 +107,7 @@ border:1px solid var(--line);background:#eef1f5;color:#3d4957}
 .places li{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:2px 16px;padding:7px 12px;background:#f5f8fb;border-radius:8px;margin-top:5px;align-items:center}
 .places .soft{grid-column:2;font-size:.87rem}
 .small p+p{margin-top:8px}
+.small+.lead{margin-top:14px}
 
 @media(max-width:640px){
 main{padding:20px 14px 44px}
@@ -133,7 +134,7 @@ main{max-width:none;padding:0}
 h2{margin-top:22px}
 h2,h3,.lead,.key,.head,.answered,.what,.how{break-after:avoid}
 .card,.note,.finding{box-shadow:none}
-.hero,.note,.command,.finding,.steps li,.checks li,.places li,tr,p{break-inside:avoid}
+.hero,.note,.command,.key,.finding,.steps li,.checks li,.places li,tr,p{break-inside:avoid}
 p{orphans:3;widows:3}
 .hero{padding:24px 26px 20px}
 a{color:inherit;text-decoration:none}

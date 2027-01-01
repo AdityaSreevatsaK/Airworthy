@@ -108,6 +108,32 @@ RULES: dict[int, Rule] = {
 
 
 @dataclass(frozen=True)
+class Level:
+    """How a severity is named and explained to readers. It changes no points: those go by severity."""
+
+    name: str
+    severity: Severity
+    meaning: str  # must not claim certainty, because a finding can be "possible"
+    rules: frozenset[int] = frozenset(RULES)
+
+
+LEVELS: tuple[Level, ...] = (
+    Level("Urgent", "critical", "A key or password appears to be in the code; deal with it today."),
+    Level("Serious", "high", "The app can hang, crash or run on without a stop."),
+    Level(
+        "Significant", "medium", "Long waits, large bills or exposed personal details are plausible.",
+        frozenset({1, 2, 3, 8, 9}),
+    ),
+    Level(
+        "Moderate", "medium", "The app may work, but the team could not see or measure a problem.", frozenset({4, 10}),
+    ),
+    Level("Minor", "low", "A limit exists, but it is not the one you chose.", frozenset({1, 8})),
+    Level("Housekeeping", "low", "Nothing is failing; this makes later changes safer.", frozenset({6, 7})),
+)
+_LEVEL_OF = {(level.severity, rule_id): level for level in LEVELS for rule_id in level.rules}
+
+
+@dataclass(frozen=True)
 class Edit:
     """An automatic change to one call. Positions are (line, character column)."""
 
@@ -145,6 +171,10 @@ class Finding:
     @property
     def rule(self) -> Rule:
         return RULES[self.rule_id]
+
+    @property
+    def level(self) -> Level:
+        return _LEVEL_OF[self.severity, self.rule_id]
 
     @property
     def sort_key(self) -> tuple:

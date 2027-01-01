@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .findings import Finding
+from .findings import LEVELS, Finding
 
 POINTS = {"critical": 20.0, "high": 10.0, "medium": 5.0, "low": 2.0}
 POSSIBLE_FACTOR = 0.5
@@ -14,6 +14,8 @@ BANDS = ((95, "A"), (80, "B"), (65, "C"), (40, "D"), (0, "F"))
 SECRET_CEILING = 64  # top of D
 UNREAD_CEILING = 79  # top of C
 SERIOUS_CEILING = UNCHECKED_CEILING = 94  # top of B
+SERIOUS = ("critical", "high")  # severities that rule out an A, even if only possible
+SERIOUS_LEVELS = " or ".join(level.name for level in LEVELS if level.severity in SERIOUS)
 VERDICTS = {
     "A": "No significant gaps were found in the areas checked.",
     "B": "Mostly in good shape, with some gaps to close.",
@@ -62,9 +64,9 @@ def grade(
             NOT_GRADED, None, f"{found}, so there is nothing to grade. This is not a pass.",
             tuple(notes), deductions,
         )
-    if score > SERIOUS_CEILING and any(f.severity in ("critical", "high") for f in findings):
+    if score > SERIOUS_CEILING and any(f.severity in SERIOUS for f in findings):
         score = SERIOUS_CEILING
-        notes.append("A high or critical finding, even a possible one, means the grade cannot be higher than B.")
+        notes.append(f"A finding rated {SERIOUS_LEVELS}, even a possible one, means the grade cannot be higher than B.")
     clean = score > UNCHECKED_CEILING
     if unchecked:
         score = min(score, UNCHECKED_CEILING)

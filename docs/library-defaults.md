@@ -238,7 +238,7 @@ limit inside a running agent and graph with a fake model:
 also hand on a limit of 25 or just below it (confirmed with a step that records its config).
 
 So rule 8 does not flag an agent that is only run where 25 applies, because that is a practical
-limit. It gives a low finding where a limit set with `with_config` is lost.
+limit. It gives a Minor finding where a limit set with `with_config` is lost.
 
 Middleware, confirmed with a fake model that never stops asking for tools:
 

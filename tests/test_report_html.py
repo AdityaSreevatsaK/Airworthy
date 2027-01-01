@@ -1,14 +1,17 @@
 """The HTML report must add up, and must not make a doubtful result look certain."""
 
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from airworthy.findings import RULES, Edit, Finding, Unchecked
+from airworthy.findings import LEVELS, RULES, Edit, Finding, Unchecked
+from airworthy.fixer import Offers, make_plan
 from airworthy.grading import grade
 from airworthy.report_html import render, score_steps
-from airworthy.scanner import ScanResult
+from airworthy.scanner import ScanResult, scan
 
 SECRET = Finding(5, "critical", "a.py", 1, "key", "remove it")
 HIDDEN = Unchecked(1, "a.py", 2, "out of sight")
@@ -65,9 +68,54 @@ def test_only_a_fully_checked_rule_without_findings_is_a_pass():
     ("$(run) app", "airworthy fix PATH<"),  # a shell would run this, also inside double quotes
     ("asha@example.org", "airworthy fix PATH<"),  # shown with the address hidden, it would not work
     ("-x", "airworthy fix ./-x<"),
+    pytest.param("C:/Users/asha/app", "airworthy fix app<", marks=pytest.mark.skipif(os.name != "nt", reason="a Windows path")),
+    ("/home/asha/app/main.py", "airworthy fix main.py<"),
+    ("~/asha/app", "airworthy fix app<"),
+    ("~asha", "airworthy fix PATH<"),
+    ("../asha/app", "airworthy fix app<"),
+    ("asha/..", "airworthy fix app<"),  # the name of the folder that was scanned
 ])
 def test_the_fix_command_is_shown_only_as_it_can_be_run(target, command):
     easy = Finding(1, "high", "a.py", 1, "m", "f", edit=Edit("timeout", (1, 0), (1, 5)))
-    html = render(report([easy], target=target))
+    html = render(report([easy], target=target), Offers(frozenset([easy])))
     assert f"<code>{command}" in html and "asha" not in html and "<b>&" not in html
     assert "airworthy fix" not in render(report(many(1, "high"), target=target))
+
+
+def test_every_severity_a_rule_can_give_has_its_level_and_keeps_its_points():
+    expected = {
+        "Urgent": ("critical", {5}, 20), "Serious": ("high", {1, 2, 8}, 10),
+        "Significant": ("medium", {1, 2, 3, 8, 9}, 5), "Moderate": ("medium", {4, 10}, 5),
+        "Minor": ("low", {1, 8}, 2), "Housekeeping": ("low", {6, 7}, 2),
+    }
+    assert [level.name for level in LEVELS] == list(expected)
+    for name, (severity, rule_ids, points) in expected.items():
+        for rule_id in rule_ids:
+            result = report(many(rule_id, severity, 1))
+            assert result.findings[0].level.name == name and result.grade.deductions == {rule_id: points}
+            assert f">{name}</span>" in render(result).split('id="check-')[1]
+
+
+def test_an_easy_fix_is_one_that_the_fix_command_would_offer(tmp_path):
+    bot = "from openai import OpenAI\nclient = OpenAI()\ndef ask(): return client.responses.create(model='m', input='x')\n"
+    (tmp_path / "locked.py").write_text(bot, "utf-8")
+    (tmp_path / "open.py").write_text(bot, "utf-8")
+    (tmp_path / "airworthy_log.py").write_text('"""Copied into this app by Airworthy."""\n', "utf-8")
+    (tmp_path / "locked.py").chmod(stat.S_IREAD)
+    try:
+        result = scan(tmp_path)
+        before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+        html, plan = render(result), make_plan(result)
+        assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+    finally:
+        (tmp_path / "locked.py").chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert sum(f.edit is not None for f in result.findings) == 6
+    assert html.count(">Easy fix</span>") == sum(len(edits) for file in plan.files for edits in file.edits.values()) == 2
+    assert html.count("Not automatic: the file is read-only.") == 3
+    # The reason that `fix` prints says where Airworthy is installed. A report may be passed on.
+    assert "made by another version of Airworthy" in html and "templates" not in html
+
+
+def test_nothing_is_called_an_easy_fix_if_no_plan_can_be_made():
+    html = render(report([Finding(1, "high", "a.py", 1, "m", "f", edit=Edit("timeout", (1, 0), (1, 5)))]))
+    assert "Needs a developer</span>" in html and ">Easy fix</span>" not in html and "airworthy fix" not in html

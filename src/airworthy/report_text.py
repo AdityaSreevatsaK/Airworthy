@@ -6,6 +6,7 @@ import textwrap
 from itertools import groupby
 
 from .findings import RULES, Finding, Unchecked
+from .fixer import Offers, find_offers
 from .privacy import hide_phones, one_line
 from .scanner import ScanResult
 
@@ -82,7 +83,9 @@ def _listed(names: list[str]) -> str:
     return " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
 
 
-def render(result: ScanResult) -> str:
+def render(result: ScanResult, offers: Offers | None = None) -> str:
+    offers = offers or find_offers(result)
+
     def wrap(text: str, indent: str, first: str | None = None) -> str:
         return _wrap(clean_line(result, text), indent, first)  # before a line break can split a secret
 
@@ -104,7 +107,7 @@ def render(result: ScanResult) -> str:
         out += ["", "-" * WIDTH, f"{rule.title}  [rule {rule_id}, {len(group)} found]", wrap(rule.why, "  ")]
         previous_fix = ""
         for finding in group:
-            label = finding.severity.upper() + (", possible" if finding.possible else "")
+            label = finding.level.name.upper() + (", possible" if finding.possible else "")
             place = clean_line(result, f"  {finding.file}:{finding.line}  [{label}]")
             out += ["", place, wrap(finding.message, "    ")]
             fix = "as above." if finding.fix == previous_fix else finding.fix
@@ -118,7 +121,7 @@ def render(result: ScanResult) -> str:
         ]
         out += [wrap(f"{place}  {text}", "    ", "  ") for place, text in unchecked_places(result.unchecked)]
     out += ["", "=" * WIDTH]
-    if any(f.edit for f in result.findings):
-        kinds = sorted({KIND_BY_RULE[f.rule_id] for f in result.findings if f.edit})
+    if offers.easy:
+        kinds = sorted({KIND_BY_RULE[f.rule_id] for f in offers.easy})
         out.append(f"Some of these can be fixed for you, with your approval ({', '.join(kinds)}): airworthy fix PATH")
     return result.clean("\n".join(out))

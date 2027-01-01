@@ -9,7 +9,8 @@ from datetime import datetime
 from html import escape
 
 from . import __version__
-from .findings import RULES, Finding, Rule
+from .findings import LEVELS, RULES, Finding, Level, Rule
+from .fixer import Offers, find_offers
 from .grading import (
     BANDS,
     INCOMPLETE,
@@ -18,7 +19,9 @@ from .grading import (
     POSSIBLE_FACTOR,
     RULE_CAP_FACTOR,
     SECRET_CEILING,
+    SERIOUS,
     SERIOUS_CEILING,
+    SERIOUS_LEVELS,
     UNCHECKED_CEILING,
     UNREAD_CEILING,
 )
@@ -46,7 +49,9 @@ _CHIPS = {  # a symbol and a word each, so that no status depends on colour
 }
 
 
-def render(result: ScanResult) -> str:
+def render(result: ScanResult, offers: Offers | None = None) -> str:
+    offers = offers or find_offers(result)
+
     def e(value: object) -> str:
         return escape(clean_line(result, str(value)), quote=True)
 
@@ -61,10 +66,10 @@ def render(result: ScanResult) -> str:
 <p class="soft">{datetime.now():%d %B %Y, %H:%M} &middot; Airworthy {__version__}</p></header>
 {_hero(result, ranked, e)}
 {_notes(result, e)}
-{_steps(result, ranked, e)}
+{_steps(result, ranked, offers, e)}
 {_breakdown(result)}
 {_checks(result)}
-{_details(result, ranked, e)}
+{_details(ranked, offers, e)}
 {_unchecked(result, e)}
 {_method(result, e)}
 </main></body></html>
@@ -167,21 +172,21 @@ def _notes(result: ScanResult, e: Clean) -> str:
 # -- what to do -----------------------------------------------------------------
 
 
-def _steps(result: ScanResult, ranked: Groups, e: Clean) -> str:
+def _steps(result: ScanResult, ranked: Groups, offers: Offers, e: Clean) -> str:
     if not ranked:
         return ""
     unsure = '<p class="soft">Possible only, so ask a person to confirm it first.</p>'
     steps = "".join(
         f'<li><div><p class="do">{escape(RULES[rule_id].action)}</p>'
-        f'{unsure if all(f.possible for f in group) else ""}</div><div class="chips">{_who(group)}</div></li>'
+        f'{unsure if all(f.possible for f in group) else ""}</div><div class="chips">{_who(group, offers)}</div></li>'
         for rule_id, group in ranked
     )
     order = "The checks that cost the most points come first." if result.grade.score is not None else "The most serious come first."
-    return f'<h2>What to do, in order</h2><p class="lead">{order}</p><ol class="card steps">{steps}</ol>{_command(result, e)}'
+    return f'<h2>What to do, in order</h2><p class="lead">{order}</p><ol class="card steps">{steps}</ol>{_command(result, offers, e)}'
 
 
-def _who(group: list[Finding]) -> str:
-    easy = sum(f.edit is not None for f in group)
+def _who(group: list[Finding], offers: Offers) -> str:
+    easy = sum(f in offers.easy for f in group)
     text = f'<span class="chip easy">{easy} easy {"fix" if easy == 1 else "fixes"}</span>' if easy else ""
     return text + (f'<span class="chip">{len(group) - easy} for a developer</span>' if easy < len(group) else "")
 
@@ -190,24 +195,35 @@ def _who(group: list[Finding]) -> str:
 _SAFE_TO_QUOTE = re.compile(r"[\w ./:()&+,@=#~\[\]{};'-]+")
 
 
-def _command(result: ScanResult, e: Clean) -> str:
-    easy = sum(f.edit is not None for f in result.findings)
+def _shown_path(result: ScanResult) -> tuple[str, str]:
+    """The path for the fix command, and where to run it. It never shows folders outside the project's own."""
+    target = result.target
+    if target is None:
+        return "", ""
+    path = target.as_posix()  # forward slashes work in every shell
+    # On Windows, a path can start at a drive or its root and still not be absolute.
+    if not (target.anchor or path.startswith("~") or ".." in target.parts):
+        return path, "Run it in the folder where you ran the scan."
+    name = result.root.name if target.name in ("", "..") else target.name
+    # A shell would put a user's folder in place of a name such as ~asha.
+    return "" if name.startswith("~") else name, "Run it from the folder that contains it."
+
+
+def _command(result: ScanResult, offers: Offers, e: Clean) -> str:
+    easy = sum(f in offers.easy for f in result.findings)
     if not easy:
         return ""
-    path = result.target.as_posix() if result.target else ""  # forward slashes work in every shell
+    path, where = _shown_path(result)
     if path.startswith("-"):
         path = f"./{path}"  # not an option
-    where = ""
     if _SAFE_TO_QUOTE.fullmatch(path) and clean_line(result, path) == path:
         command = f'airworthy fix "{path}"' if re.search(r"[^\w./:-]", path) else f"airworthy fix {path}"
-        if not result.target.is_absolute():
-            where = " Run it in the folder where you ran the scan."
     else:  # a path with something hidden, or that a shell could misread, would not work as shown
-        command, where = "airworthy fix PATH", " Replace PATH with the path that you scanned."
+        command, where = "airworthy fix PATH", "Replace PATH with the path that you scanned."
     return (
         f'<div class="card command"><h3>Start with the easy fixes</h3><p>Airworthy can propose a change for '
         f"{easy} of the {count(len(result.findings), 'finding')}:</p><pre><code>{e(command)}</code></pre>"
-        f'<p class="soft">It shows each change and asks yes or no. Nothing is changed unless you answer y.{where} '
+        f'<p class="soft">It shows each change and asks yes or no. Nothing is changed unless you answer y. {where} '
         "If a change cannot be made safely, it is left to a developer. "
         "Commit or back up the project first, and run its tests afterwards.</p></div>"
     )
@@ -240,8 +256,8 @@ def _limits(result: ScanResult, highest: int) -> str:
     limits = (
         (SECRET_CEILING, any(f.rule_id == 5 and not f.possible for f in result.findings), "a key is written in the code"),
         (UNREAD_CEILING, result.unread, "some of the code could not be read"),
-        (SERIOUS_CEILING, any(f.severity in ("critical", "high") for f in result.findings),
-         "there is a high or critical finding, even if only a possible one"),
+        (SERIOUS_CEILING, any(f.severity in SERIOUS for f in result.findings),
+         f"there is a finding rated {SERIOUS_LEVELS}, even if only a possible one"),
         (UNCHECKED_CEILING, result.unchecked, "some settings or safeguards could not be checked"),
     )
     return " and ".join(why for ceiling, applies, why in limits if applies and ceiling <= highest)
@@ -275,11 +291,11 @@ def _breakdown(result: ScanResult) -> str:
 
 
 def _cost(group: list[Finding]) -> str:
-    """How the findings of one check add up, such as "1 high at 10, 2 possible high at 5; at most 20 for one check"."""
-    kinds = Counter((f.severity, f.possible) for f in group)
-    costs = {kind: POINTS[kind[0]] * (POSSIBLE_FACTOR if kind[1] else 1) for kind in kinds}
+    """How the findings of one check add up, such as "1 Serious at 10, 3 possible Serious at 5; this check can cost at most 20"."""
+    kinds = Counter((f.level, f.possible) for f in group)
+    costs = {kind: POINTS[kind[0].severity] * (POSSIBLE_FACTOR if kind[1] else 1) for kind in kinds}
     text = ", ".join(
-        f"{number} {'possible ' if kind[1] else ''}{escape(kind[0])} at {costs[kind]:g}" for kind, number in kinds.items()
+        f"{number} {'possible ' if kind[1] else ''}{kind[0].name} at {costs[kind]:g}" for kind, number in kinds.items()
     )
     most = RULE_CAP_FACTOR * max(costs.values())
     capped = sum(costs[kind] * number for kind, number in kinds.items()) > most
@@ -333,12 +349,24 @@ def _status(result: ScanResult, rule: Rule) -> tuple[dict[str, int], str]:
 # -- the details ----------------------------------------------------------------
 
 
-def _details(result: ScanResult, ranked: Groups, e: Clean) -> str:
+def _details(ranked: Groups, offers: Offers, e: Clean) -> str:
     if not ranked:
         return ""
-    cards = "".join(_finding_card(rule_id, group, e) for rule_id, group in ranked)
+    cards = "".join(_finding_card(rule_id, group, offers, e) for rule_id, group in ranked)
     return f"""<h2>Findings in detail</h2><p class="lead">For the team that makes the changes.
-&ldquo;Easy fix&rdquo; means that Airworthy can propose the change. Everything else needs a developer.</p>{cards}"""
+&ldquo;Easy fix&rdquo; means that Airworthy can propose the change. Everything else needs a developer.</p>{_levels()}{cards}"""
+
+
+def _levels() -> str:
+    rows = "".join(
+        f"<p>{_level_chip(level)}{escape(level.meaning)} {POINTS[level.severity]:g}&nbsp;points.</p>" for level in LEVELS
+    )
+    return f"""<p class="lead">Each finding has a level, which says what is at stake. It does not say how certain the
+finding is: one marked &ldquo;Possible&rdquo; still needs a person to confirm it, and costs half.</p><div class="key">{rows}</div>"""
+
+
+def _level_chip(level: Level) -> str:
+    return f'<span class="chip sev-{level.severity}">{level.name}</span>'
 
 
 def _merged(items: Iterable, key: Callable) -> dict:
@@ -348,7 +376,7 @@ def _merged(items: Iterable, key: Callable) -> dict:
     return groups
 
 
-def _finding_card(rule_id: int, group: list[Finding], e: Clean) -> str:
+def _finding_card(rule_id: int, group: list[Finding], offers: Offers, e: Clean) -> str:
     rule = RULES[rule_id]
     possible = sum(f.possible for f in group)
     chips = (_chip("gap", len(group) - possible) if possible < len(group) else "") + (_chip("possible", possible) if possible else "")
@@ -364,23 +392,23 @@ def _finding_card(rule_id: int, group: list[Finding], e: Clean) -> str:
         for fix, places in _merged(same_message, lambda f: f.fix).items():
             if not shared:
                 body += f'<p class="how"><strong>Fix:</strong> {e(fix)}</p>'
-            body += f'<ul class="places">{"".join(_place(f, e) for f in places)}</ul>'
+            body += f'<ul class="places">{"".join(_place(f, offers, e) for f in places)}</ul>'
     return f"""<section class="card finding" id="check-{rule_id}"><div class="head"><h3>{escape(rule.question)}</h3>
 <div class="chips">{chips}</div></div><p class="answered">{escape(_title(group))}</p>
 <p><strong>Why it matters:</strong> {escape(rule.why)}</p>{fix_once}{unsure}{body}</section>"""
 
 
-def _place(finding: Finding, e: Clean) -> str:
+def _place(finding: Finding, offers: Offers, e: Clean) -> str:
     possible = _chip("possible") if finding.possible else ""
-    if finding.edit:
+    if finding in offers.easy:
         who, reason = '<span class="chip easy">Easy fix</span>', ""
     else:
         who = '<span class="chip">Needs a developer</span>'
-        reason = f'<p class="soft">Not automatic: {e(finding.manual_reason)}.</p>' if finding.manual_reason else ""
-    severity = escape(finding.severity)
+        why = offers.reasons.get(finding) or finding.manual_reason
+        reason = f'<p class="soft">Not automatic: {e(why)}.</p>' if why else ""
     return (
         f"<li><code>{_breakable(e(finding.file))}:{finding.line}</code><div class=\"chips\">"
-        f'<span class="chip sev-{severity}">{severity.capitalize()}</span>{possible}{who}</div>{reason}</li>'
+        f'{_level_chip(finding.level)}{possible}{who}</div>{reason}</li>'
     )
 
 
@@ -398,13 +426,17 @@ These are out of sight, so they are neither gaps nor passes. A developer should 
 
 def _method(result: ScanResult, e: Clean) -> str:
     skipped = f"<p>Folders skipped: {e(', '.join(result.skipped_dirs))}.</p>" if result.skipped_dirs else ""
-    points = ", ".join(f"{escape(name)} {cost:g}" for name, cost in POINTS.items())
+    points = ", ".join(
+        f"{' and '.join(level.name for level in LEVELS if level.severity == severity)} {cost:g}"
+        for severity, cost in POINTS.items()
+    )
     bands = ", ".join(f"{letter}: {floor} or more" for floor, letter in BANDS[:-1])
     return f"""<h2>How the grade works, and what it does not cover</h2><div class="soft small">
 <p>Every app starts at 100 and loses points for each finding: {points}. A possible finding counts half. One check can
 cost at most {RULE_CAP_FACTOR:g} times its most expensive finding. {bands}, {BANDS[-1][1]}: below {BANDS[-2][0]}.</p>
-<p>A key found in the code limits the grade to {_band(SECRET_CEILING)}, and any other high or critical finding, even a
+<p>A key found in the code limits the grade to {_band(SECRET_CEILING)}, and any other finding rated {SERIOUS_LEVELS}, even a
 possible one, to {_band(SERIOUS_CEILING)}. Anything that could not be checked costs nothing, but limits it to
 {_band(UNCHECKED_CEILING)}. Code that could not be read limits it to {_band(UNREAD_CEILING)}.</p>
 <p>Only Python files are read, and only supported AI libraries are checked. A good grade means that these ten gaps were
-not found. It does not show that the app is secure, accurate or compliant.</p>{skipped}</div>"""
+not found. It does not show that the app is secure, accurate or compliant.</p>{skipped}</div>
+{'' if result.findings else _levels()}"""
