@@ -40,7 +40,7 @@ def many(rule_id, severity, number=3):
     (report([SECRET], [HIDDEN], unread=1), 64, "Limited to 64, because a key is written in the code"),
     (report(unread=1), 79, "Limited to 79, because some of the code could not be read"),
     (report(unchecked=[HIDDEN]), 94, "Limited to 94, because some settings or safeguards could not be checked"),
-    (report([Finding(9, "medium", "a.py", 1, "m", "f", possible=True)]), 98, "Rounded to a whole number"),
+    (report([Finding(9, "medium", "a.py", 1, "m", "f", possible=True)]), 98, "Rounded up to a whole number"),
     (report([SECRET, SECRET, *many(1, "high"), *many(2, "high"), *many(8, "high"), *many(3, "medium")]), 0,
      "The score cannot go below 0"),
 ])
@@ -49,6 +49,39 @@ def test_the_points_add_up_and_a_limit_has_its_own_line(result, score, last):
     assert result.grade.score == score == 100 + sum(points for _, _, points in steps)
     assert (steps[-1][1] if steps else None) == last
     assert last is None or last in render(result)
+
+
+@pytest.mark.parametrize("result, sets_the_score, leaves_it", [
+    (report([SECRET]), "cannot be higher than D", "cannot rise above D"),
+    (report(unchecked=[HIDDEN]), "cannot be higher than B", "stays at B or lower"),
+    (report(unread=1), "cannot be higher than C", "stays at C or lower"),
+])
+def test_a_limit_is_called_the_cause_only_if_it_set_the_score(result, sets_the_score, leaves_it):
+    assert sets_the_score in render(result) and leaves_it not in render(result)
+    lower = many(1, "high") + many(2, "high") + many(8, "high")  # 40 points or less are left
+    below = report([*result.findings, *lower], result.unchecked, len(result.unread))
+    assert leaves_it in render(below) and sets_the_score not in render(below)
+
+
+@pytest.mark.parametrize("result, first", [
+    (report([SECRET, *many(3, "medium")]), "Cancel the exposed key"),
+    (report([Finding(1, "high", "a.py", line, "m", "f", possible=True) for line in range(9)], [HIDDEN]),
+     "Ask a developer to confirm the possible missing time limit (9 places). If it is real, set a time limit"),
+    (report([SECRET], [HIDDEN], unread=1), "Ask a developer to make <code>b.py</code> readable"),
+    (report(many(6, "low", 1), [HIDDEN]), "Ask a developer to check the place listed under"),
+])
+def test_do_this_first_is_the_first_step(result, first):
+    html = render(result)
+    shown = html.split("Do this first</strong> ")[1].split("</p>")[0]
+    assert shown.startswith(first) and html.split('<p class="do">')[1].split("</p>")[0] == shown
+
+
+def test_all_ten_checks_passed_is_said_only_if_they_did():
+    claim = "All ten checks passed"
+    assert claim in render(report()) and render(report()).count('class="chip pass"') == 11  # with the one in the key
+    small = report(many(6, "low", 1))
+    assert small.grade.letter == "A"
+    assert not any(claim in render(r) for r in (small, report(unchecked=[HIDDEN]), report(unread=1)))
 
 
 def test_only_a_fully_checked_rule_without_findings_is_a_pass():

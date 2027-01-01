@@ -38,8 +38,9 @@ The report is written to `airworthy-report.html` in the current folder unless yo
 place. An existing file is replaced only if it is an earlier Airworthy report.
 
 The report is one page that works offline and can be printed on A4. It starts with a plain answer, the
-score on a scale of the grades, and what to do first. It then shows how 100 points became the score,
-line by line, and asks each of the ten checks as a question, with these results:
+score on a scale of the grades, and what to do first. It then lists everything to do, in order, with the
+points that each check costs today. Next, it asks each of the ten checks as a question, with the results
+below, shows how 100 points became the score, line by line, and describes each finding.
 
 - **Pass:** nothing was found in the code that was checked. It is not a guarantee.
 - **Gap:** a safeguard is missing.

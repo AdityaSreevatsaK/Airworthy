@@ -46,8 +46,7 @@ def by_rule(findings: list[Finding]) -> list[tuple[int, list[Finding]]]:
 
 def coverage_notes(result: ScanResult) -> list[str]:
     notes = list(result.grade.notes)
-    listed = {u.file for u in result.unchecked}  # already named, with the reason
-    untraced = [file for file in result.untraced if file not in listed]
+    untraced = untraced_files(result)
     if untraced:
         notes.append("These files import a supported AI library, but no AI call in them could be followed: " + _some(untraced))
     if result.tests_with_calls:
@@ -55,6 +54,11 @@ def coverage_notes(result: ScanResult) -> list[str]:
     if result.links:
         notes.append("Links to other files or folders are not followed: " + _some(result.links))
     return notes
+
+
+def untraced_files(result: ScanResult) -> list[str]:
+    named = {u.file for u in result.unchecked}  # already named, with the reason
+    return [file for file in result.untraced if file not in named]
 
 
 def _some(names: list[str]) -> str:
@@ -74,12 +78,12 @@ def unchecked_places(unchecked: list[Unchecked]) -> list[tuple[str, str]]:
         setting = _SETTING.get(item.rule_id, "AI call")
         places.setdefault((item.file, item.line, item.reason), []).append(setting)
     return [
-        (f"{file}:{line}", f"{_listed(list(dict.fromkeys(names)))}: {reason}")
+        (f"{file}:{line}", f"{listed(list(dict.fromkeys(names)))}: {reason}")
         for (file, line, reason), names in places.items()
     ]
 
 
-def _listed(names: list[str]) -> str:
+def listed(names: list[str]) -> str:
     return " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
 
 
