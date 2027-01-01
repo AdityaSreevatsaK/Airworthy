@@ -496,6 +496,8 @@ def _records(instrumentor: _Instrumentor, call: AICall) -> bool:
 def _is_related(instrumentor: _Instrumentor, call: AICall) -> bool:
     """Whether an instrumentor may record a call. LangChain's models use the SDKs of their providers."""
     library = _library(call.target.library)
+    if library == "litellm":
+        return instrumentor.library == "openai"  # which it uses for some providers
     if instrumentor.library == "langchain":
         return call.target.api != "sdk"
     return library in (instrumentor.library, "unknown") or not call.target.certain

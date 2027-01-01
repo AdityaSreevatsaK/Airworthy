@@ -146,6 +146,12 @@ _UNSEEN_LAYER = ast.parse("unseen.with_config(**options)", mode="eval").body
 assert isinstance(_UNSEEN_LAYER, ast.Call)
 SUPPORTED_PACKAGES = {
     "openai", "groq", "anthropic", "langchain", "langchain_openai", "langchain_groq", "langchain_anthropic", "langgraph",
+    "litellm",
+}
+# The functions of litellm that are checked, and whether each is async. See litellm_calls.py for its settings.
+LITELLM_CALLS = {
+    f"{package}.{name}": name == "acompletion"
+    for package in ("litellm", "litellm.main") for name in ("completion", "acompletion")
 }
 # Options that send a client's calls to a server other than the provider's own.
 SERVER_OPTIONS = ("base_url", "azure_endpoint", "openai_api_base", "groq_api_base")
@@ -2170,6 +2176,9 @@ class Project:
         sure = True
         if alias is not None and alias.attr in SDK_METHODS | RUN_METHODS | OLD_RUN_METHODS:
             func, sure = alias, shortcut[2]  # such as `create = client.chat.completions.create`
+        target = self._litellm_target(module, func)
+        if target is not None:
+            return AICall(module, node, func, args, target, "litellm", wrapper)
         found = self._sdk_target(module, node, func) if isinstance(func, ast.Attribute) else None
         if found is None:
             target = self._langchain_target(module, node, func)
@@ -2179,6 +2188,49 @@ class Project:
         self._aliased.add(func)
         kind, target = found
         return AICall(module, node, func, args, target if sure else _doubted(target), kind, wrapper)
+
+    def _litellm_target(self, module: Module, func: ast.expr) -> Target | None:
+        """What `litellm.completion` is, if the name can only mean that. Others are listed by other_libraries.py."""
+        kinds = {LITELLM_CALLS.get(origin) for origin in module.origins(func)}
+        if len(kinds) != 1 or None in kinds or self._litellm_replaced:
+            return None
+        root = func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        assert isinstance(root, ast.Name)
+        binding = module.binding(root)
+        if binding is not None and not all(map(is_none, binding.values)):
+            return None  # a None until the library is imported is never called
+        place = (binding.scope, root.id) if binding is not None else (module.tree, root.id)
+        if (
+            place in self.set_from_outside or place in module.sharers or place in module.shared
+            or module.partly_hidden(root) or root.id in module.captured
+            or module.definitions(root) or module.definitions(root, classes=True)
+        ):
+            return None
+        folder = module.dotted.rpartition(".")[0]
+        for other in self._named_litellm:  # the project's own litellm.py, which may be what is imported
+            start = other.dotted.partition("litellm")[0].rstrip(".")
+            if other is not module and start in ("", "src", folder):
+                return None
+        return Target("sdk", "litellm", next(iter(kinds)), module=module)
+
+    @cached_property
+    def _named_litellm(self) -> list[Module]:
+        return [m for m in self.modules if "litellm" in m.dotted.split(".")]
+
+    @cached_property
+    def _litellm_replaced(self) -> bool:
+        """Whether the app puts something else in place of litellm's functions, as in `litellm.completion = traced`."""
+        for module in self.app_modules:
+            for node in module.nodes:
+                if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+                    if LITELLM_CALLS.keys() & set(module.origins(node)):
+                        return True
+                elif isinstance(node, ast.Call) and attr_name(node) in _SETTERS and len(node.args) > 2:
+                    if f"{module.qualname(node.args[0])}.{_text_key(node.args[1])}" in LITELLM_CALLS:
+                        return True
+        return False
 
     def _langchain_target(self, module: Module, node: ast.Call, func: ast.expr) -> Target | None:
         if isinstance(func, ast.Attribute) and func.attr in RUN_METHODS | OLD_RUN_METHODS | EMBED_METHODS:
@@ -2207,6 +2259,9 @@ class Project:
         if target and target.api == "sdk":
             target = replace(target, certain=target.certain and home is module)
             return kind, target if sure else _doubted(target)
+        makers = [receiver, *home.lookup(receiver)]
+        if any(isinstance(m, ast.Call) and (home.qualname(m.func) or "").startswith("litellm.") for m in makers):
+            return None  # litellm's own client, which other_libraries.py lists
         # `x.chat.completions.create(...)` is distinctive even when x is unknown;
         # `x.responses.create(...)` is not, so it needs supporting evidence.
         named = {k.arg for k in node.keywords} if node is not None else set()

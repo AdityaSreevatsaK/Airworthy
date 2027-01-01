@@ -4,9 +4,10 @@ Airworthy reads the code of a Python GenAI app, looks for ten missing production
 grades the app from A to F and proposes fixes. It works offline, uses no AI and never runs the
 code it scans.
 
-It supports the OpenAI SDK, the Groq SDK, the Anthropic SDK and LangChain (including LangGraph agents).
-LangChain models are fully checked only if they are OpenAI, Azure OpenAI, Groq or Anthropic ones. See
-[Supported LangChain models](#supported-langchain-models).
+It supports the OpenAI SDK, the Groq SDK, the Anthropic SDK, LangChain (including LangGraph agents)
+and litellm's `completion` and `acompletion`. LangChain models are fully checked only if they are
+OpenAI, Azure OpenAI, Groq or Anthropic ones. See [Supported LangChain
+models](#supported-langchain-models).
 
 > **Early version.** Commit or back up your project before you run `airworthy fix`. Review each
 > change, and run your own tests afterwards. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
@@ -67,7 +68,7 @@ cp -r examples/messy_app demo/messy_app
 
 | # | Rule | Severity | Automatic fix |
 |---|---|---|---|
-| 1 | No explicit timeout | High for LangChain or `timeout=None`, medium for OpenAI and Anthropic, low for Groq | Yes |
+| 1 | No explicit timeout | High for LangChain or `timeout=None`, medium for OpenAI, Anthropic and litellm, low for Groq | Yes |
 | 2 | Failed AI calls not handled | High, or medium if errors are silently ignored | |
 | 3 | No limit on answer length | Medium | Yes |
 | 4 | AI call not logged | Medium | Yes |
@@ -124,6 +125,12 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
     or plain value written in place, so it cannot return a `Command`
   - the app does not call `invoke`, `stream` or similar on an object from a package that Airworthy does
     not know, because that may be a graph that chooses where the outer one goes next.
+- **litellm:** `timeout=None` counts as not set, because litellm then uses its default of 10 minutes.
+  `litellm.APIError` does not include rate limits or timeouts, so rule 2 counts it as catching only
+  some errors; `openai.APIError` includes them all. Rule 3 does not apply to Anthropic's models, for
+  which litellm sets a limit itself, and is "possible" if the provider cannot be told from the model
+  name. Callbacks count for rule 4 only if they are plainly set before the call. `set_verbose` does
+  not count.
 
 ### Supported LangChain models
 
@@ -195,9 +202,10 @@ Diffs hide likely secrets and personal data. A change inside hidden text is refu
 - **Timeout:** 60 seconds, or 30 for Groq. By default, the libraries retry twice, so the longest
   wait is about three times that. Reasoning models and long answers may need more; use `--timeout`
   to change it.
-- **Answer length:** for OpenAI and Groq models only. 2,048 tokens, 8,192 for known reasoning models
-  and 4,096 if the model is not recognised. These are starting points. Too tight a limit cuts
-  answers off, and a reasoning model can spend the whole limit thinking and return an empty answer.
+- **Answer length:** for OpenAI and Groq models only, also through litellm. 2,048 tokens, 8,192 for
+  known reasoning models and 4,096 if the model is not recognised. These are starting points. Too
+  tight a limit cuts answers off, and a reasoning model can spend the whole limit thinking and
+  return an empty answer.
 - **Logging:** copies one file, `airworthy_log.py`, into the app and passes AI calls through it. It
   needs only the standard library, so the app does not depend on Airworthy. It records model, time
   taken, tokens, error type and status code. For Anthropic, the input tokens include those written
@@ -230,15 +238,16 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   does not show that the app is secure, accurate or compliant.
 - Only Python files (`.py` and `.pyw`) are read. Keys in `.env`, notebooks, YAML or version history
   are not found, and settings made in gateways, proxies or environment variables are not seen.
-- Only the OpenAI SDK, Groq SDK, Anthropic SDK and LangChain are recognised, and only the LangChain
-  models [listed above](#supported-langchain-models) are fully checked. Calls through `litellm`,
+- Only the OpenAI SDK, Groq SDK, Anthropic SDK, LangChain and litellm are recognised, and only the
+  LangChain models [listed above](#supported-langchain-models) are fully checked. Calls through
   `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock
-  (`boto3`) are listed under "Could not be checked". So are the timeouts of Anthropic's clients for
-  other clouds, such as `AnthropicBedrock` and `AnthropicVertex`, and calls to its managed agent
-  sessions, message threads and older `completions.create`. Calls through any other library are not
-  mentioned. The report also lists files that import a supported library but show no call that could
-  be followed. A file that only names a client as a type counts if it is an Anthropic client and the
-  file passes it somewhere that cannot be followed.
+  (`boto3`) are listed under "Could not be checked". So is all of litellm except `completion` and
+  `acompletion`, such as its `Router`, `responses` and `embedding`, and the timeouts of Anthropic's
+  clients for other clouds, such as `AnthropicBedrock` and `AnthropicVertex`, and calls to its
+  managed agent sessions, message threads and older `completions.create`. Calls through any other
+  library are not mentioned. The report also lists files that import a supported library but show no
+  call that could be followed. A file that only names a client as a type counts if it is an
+  Anthropic client and the file passes it somewhere that cannot be followed.
 - Clients passed in as parameters, and models passed to agents, are checked where they are created,
   but only if every caller can be followed. Otherwise they are listed as "could not be checked". If
   callers pass different clients, or the client is kept in Streamlit's `session_state`, a missing
@@ -271,6 +280,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - `source.py` reads the files, and `analysis.py` finds AI calls. `later.py` follows coroutines and
   streams to where they are awaited or read.
 - `other_libraries.py` finds AI calls made through libraries that are not supported.
+- `litellm_rules.py` holds rules 1 and 3 for litellm, and `litellm_calls.py` reads its settings.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
   settings, `passed.py` for clients passed as parameters, `reach.py` for the clients that a changed
   setting may belong to, `deadlines.py` and `futures.py` for limits set around a call, `tracing.py` for

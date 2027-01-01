@@ -10,6 +10,9 @@ langchain-groq 1.2.1, langgraph 1.3.6. Checked on 28 December 2026 with the same
 anthropic 2.25.0, langchain-anthropic 1.9.3. Defaults change between versions, so check again when
 upgrading.
 
+litellm was checked on 1 January 2027 by reading the source of versions 1.60.0, 1.111.1 and 1.116.0.
+It was not installed or run, so nothing about it below is confirmed by a request.
+
 ## Timeouts and retries
 
 | Client | Timeout when not set | Retries | Timeout on the request |
@@ -69,6 +72,30 @@ Confirmed with a fake key and a transport that answers inside the process:
 
 `AnthropicBedrock`, `AnthropicVertex` and the other clients for clouds were not checked.
 
+### litellm
+
+For `litellm.completion` and `litellm.acompletion`:
+
+| Setting | 1.60.0 | 1.111.1 and 1.116.0 |
+|---|---|---|
+| No timeout, or `timeout=None` | 600 s | 600 s (in 1.116.0, 6,000 s for `a2a/` agents) |
+| `request_timeout` on the call | used if `timeout` is not set | the same |
+| `timeout=0` | 600 s | kept as 0 |
+| `litellm.request_timeout`, `REQUEST_TIMEOUT` | ignored | used if the call sets no timeout |
+| `stream_timeout` on the call | ignored | used for streamed answers |
+| `httpx.Timeout(None)` | no limit for OpenAI, Azure and Bedrock, 600 s for others | no limit for providers that accept it, 600 s for others |
+
+- Source: `litellm/main.py`, and in the newer versions `litellm/litellm_core_utils/completion_timeout.py`.
+- The limit applies to each attempt. Retries differ by provider: 2 were found for OpenAI and none for
+  Anthropic.
+- Rule 1 says "could not be checked" where the versions differ, because the one an app uses is not
+  known.
+- Every error that litellm raises for a provider is based on the matching class in `openai`. So
+  `litellm.APIError` is one error beside `RateLimitError` and `Timeout`, while `openai.APIError`
+  includes them all (`litellm/exceptions.py`).
+- `success_callback` is accepted on the call in all three versions, `callbacks` only in the newer
+  ones.
+
 ### Waiting for a future
 
 Read in Python 3.12's `concurrent.futures`:
@@ -114,6 +141,13 @@ Rule 3 does not apply to Anthropic:
 - `ChatAnthropic` fills in `max_tokens` if it is left out or `None`. It uses the model's own maximum
   from the package's list, which is 64,000 or 128,000 for the models it knows, and 4,096 for any
   other (confirmed).
+
+litellm takes `max_tokens` and `max_completion_tokens`, and passes both on for OpenAI and Groq:
+
+- For Anthropic's models it fills in a limit: 4,096 in 1.60.0, and the model's own maximum in the
+  newer versions. So rule 3 does not apply to them, as for `ChatAnthropic`.
+- It sets none for OpenAI, Azure OpenAI and Groq. Other providers were not checked, so a finding for
+  them is "possible".
 
 ## Other AI calls
 
@@ -161,6 +195,9 @@ credits an instrumentor only with the calls in this table.
   callbacks, so they are not recorded either.
 - A LangChain model uses its provider's SDK, so an SDK instrumentor may record its calls. This was not
   followed through, so rule 4 marks such a call "possible".
+- litellm sends the requests for OpenAI and some other providers through the `openai` package, but not
+  for all, and it does not use the `groq` or `anthropic` packages. So with an OpenAI instrumentor, rule 4
+  marks a litellm call "possible". Instrumentors of litellm itself were not read, so they give the same.
 - `instrument()` alone keeps nothing. Until a tracer provider is set, `opentelemetry-api` 1.46.2 hands
   out a tracer whose spans do nothing, and `TracerProvider` of `opentelemetry-sdk` 1.46.2 starts with no
   span processor, so its spans go nowhere. That is why rule 4 also looks for an exporter.

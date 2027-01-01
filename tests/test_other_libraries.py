@@ -50,9 +50,9 @@ def test_an_app_with_only_another_library_is_not_graded_but_the_library_is_named
                "    async def f(self): return await self.c.chat(model='m')"),
     ("mistralai", "from mistralai import Mistral\n_c = None\ndef get():\n    global _c\n    _c = _c or Mistral()\n"
                   "    return _c\ndef f():\n    with get().chat.stream() as s: return s"),
-    ("litellm", "from litellm import acompletion as go\nasync def f(): return await go(model='m')"),
-    ("litellm", "try:\n    import litellm\nexcept ImportError:\n    litellm = None\n"
-                "def f(): return litellm.completion(model='m')"),
+    ("ollama", "from ollama import chat as go\ndef f(): return go(model='m')"),
+    ("ollama", "try:\n    import ollama\nexcept ImportError:\n    ollama = None\n"
+               "def f(): return ollama.chat(model='m')"),
     ("google-genai", "from google import genai\ndef f():\n    with genai.Client() as c:\n"
                      "        return c.models.generate_content(model='m')"),
     ("google.generativeai", "import google.generativeai as genai\nchat = genai.GenerativeModel('m').start_chat()\n"
