@@ -260,8 +260,9 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   streams to where they are awaited or read.
 - `other_libraries.py` finds AI calls made through libraries that are not supported.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
-  settings, `passed.py` for clients passed as parameters, `deadlines.py` for limits set around a
-  call, `loops.py` for hand-written agent loops and `graphs.py` for LangGraph graphs.
+  settings, `passed.py` for clients passed as parameters, `reach.py` for the clients that a changed
+  setting may belong to, `deadlines.py` for limits set around a call, `loops.py` for hand-written
+  agent loops and `graphs.py` for LangGraph graphs.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.

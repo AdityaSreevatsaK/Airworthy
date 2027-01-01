@@ -8,7 +8,6 @@ certain which value is in use there.
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -18,6 +17,7 @@ from .analysis import (
     AICall, Also, Binding, CHAT_ANTHROPIC_SETTING, LAYER_METHODS, Module, RUN_METHODS, State, Target, attr_name,
     class_around, is_none, keyword, sdk_of,
 )
+from .reach import Reach, is_openai, parameters
 
 if TYPE_CHECKING:
     from .values import Assigned, Change, Values
@@ -98,43 +98,67 @@ class Passed:
         return found if complete and not changed else []
 
     @cached_property
-    def changed_later(self) -> dict[ast.Call, list[tuple[Layers, Assigned]]]:
-        """Clients with settings that are, or may be, changed through a parameter, as in `client.timeout = 5`.
-
-        Values.changed covers the other changes. Which calls come after one of these is not followed. Each
-        change is listed with the layers, such as with_options, of the copy that it is made to.
-        """
+    def _found_changes(self) -> tuple[dict[ast.Call, list[tuple[Layers, Assigned]]], list[Assigned]]:
+        """The changes that Values.changed and Values.module_option do not see, for clients and the `openai` module."""
         found: dict[ast.Call, list[tuple[Layers, Assigned]]] = {}
+        to_module: list[Assigned] = []
+        starts: list[Assigned] = []
         for module in self.project.app_modules:
             for node in module.nodes:
                 change = self.values.setting_change(module, node)
                 if change is None or getattr(change.holder, "id", "") in ("self", "cls"):
                     continue
-                seen = {t.origin for t in self.project.resolve_any(module, change.holder)} - {None}
-                if seen and not _parameters(module.binding(change.holder)):
+                if not is_openai(module, change.holder):
+                    starts.append((module, change))
+        behind = Reach(self).behind([(module, change.holder) for module, change in starts])
+        for (module, change), (targets, openai) in zip(starts, behind):
+            if openai:
+                to_module.append((module, change))
+            seen = {t.origin for t in self.project.resolve_any(module, change.holder)}
+            for target in targets:
+                if target.origin in seen:
                     continue
-                for source in self._follow(module, change.holder, loose=True)[0]:
-                    target = source.target
-                    if target.origin in seen:
-                        continue
-                    # Only ChatAnthropic has a setting with this name.
-                    if change.name != CHAT_ANTHROPIC_SETTING or (target.api, target.library) == ("langchain", "anthropic"):
-                        found.setdefault(target.origin, []).append((target.layers, (module, change)))
-        return found
+                # Only ChatAnthropic has a setting with this name.
+                is_claude = (target.api, target.library) == ("langchain", "anthropic")
+                if change.name != CHAT_ANTHROPIC_SETTING or is_claude:
+                    found.setdefault(target.origin, []).append((target.layers, (module, change)))
+        return found, to_module
 
-    def changes(self, target: Target, name: str) -> list[tuple[Module, Change, State]]:
-        """The changes in changed_later that may reach one setting of a client or model, and what each sets."""
+    @property
+    def changed_later(self) -> dict[ast.Call, list[tuple[Layers, Assigned]]]:
+        """Clients with settings that may be changed out of plain sight, as by a function that is given the client.
+
+        Values.changed covers the other changes. Which calls come after one of these is not followed. Each
+        change is listed with the layers, such as with_options, of the copy that it is made to.
+        """
+        return self._found_changes[0]
+
+    def changes(
+        self, target: Target, name: str, copied_by: ast.Call | None = None,
+    ) -> list[tuple[Module, Change, State]]:
+        """The changes in changed_later that may reach one setting of a client or model, and what each sets.
+
+        With `copied_by`, a call of with_options, only those made to the copy that it returns.
+        """
         return [
-            (module, change, State.UNKNOWN if change.name is None else self.values.changed_to(module, change).state)
+            (module, change, self._state_after(module, change))
             for layers, (module, change) in self.changed_later.get(target.origin, ())
             if change.name in (name, None) and target.layers[:len(layers)] == layers
+            and (copied_by is None or copied_by in layers)
         ]
 
-    def _follow(self, module: Module, expr: ast.AST, loose: bool = False) -> tuple[list[Source], bool]:
-        """The clients and models behind an expression, and whether that is all of them.
+    def module_changes(self, name: str) -> list[tuple[Module, Change, State]]:
+        """The same for a setting of the `openai` module itself."""
+        return [
+            (module, change, self._state_after(module, change)) for module, change in self._found_changes[1]
+            if change.name in (name, None)
+        ]
 
-        `loose` adds those that may be behind it where the code does not settle it.
-        """
+    def _state_after(self, module: Module, change: Change) -> State:
+        return State.UNKNOWN if change.name is None else self.values.changed_to(module, change).state
+
+    def _follow(self, module: Module, expr: ast.AST) -> tuple[list[Source], bool]:
+        """The clients and models behind an expression, and whether that is all of them."""
         found: list[Source] = []
         complete = True
         pending: list[tuple[Module, ast.AST, Layers, bool]] = [(module, expr, (), True)]
@@ -155,12 +179,12 @@ class Passed:
                 complete = complete and expr.func.attr not in _ALTERNATIVES
                 pending.append((module, expr.func.value, (expr, *layers), sure))
                 continue
-            options, still_sure = self._step(module, expr, loose)
+            options, still_sure = self._step(module, expr)
             complete = complete and bool(options) and None not in options
             pending += [(*option, layers, sure and still_sure) for option in options if option is not None]
         return found, complete and bool(found)
 
-    def _step(self, module: Module, expr: ast.AST, loose: bool) -> tuple[list[Written | None], bool]:
+    def _step(self, module: Module, expr: ast.AST) -> tuple[list[Written | None], bool]:
         """What an expression may stand for, one step back, and whether each of these is certain to be used."""
         if isinstance(expr, (ast.Await, ast.NamedExpr)):
             return [(module, expr.value)], True
@@ -170,17 +194,12 @@ class Passed:
             values = expr.values if isinstance(expr.op, ast.Or) else expr.values[-1:]
             return [(module, value) for value in values], False
         if isinstance(expr, ast.arg):
-            options = self._given(module, expr)
-            return options + self._handed_over(module, expr) if loose and None in options else options, True
-        key = _session_key(module, expr)
-        if key is not None:
-            defaults = [(module, d) for d in expr.args[1:]] if isinstance(expr, ast.Call) else []
-            return [*self._session.get(key, []), *defaults, *([None] if self._session_hidden else [])], False
+            return self._given(module, expr), True
+        kept = self.session_values(module, expr)
+        if kept is not None:
+            return [*kept, *([None] if self._session_hidden else [])], False
         if isinstance(expr, (ast.Name, ast.Attribute)):
             options = self._assigned(module, expr)
-            if loose and options == [None]:
-                binding = module.binding(expr)
-                options += [*self.values._behind(module, expr), *((binding.module, p) for p in _parameters(binding))]
         elif isinstance(expr, ast.Call):
             options = self._returned(module, expr)
             # With several callers, a parameter that is handed back is not the same for each of them.
@@ -195,7 +214,7 @@ class Passed:
         if isinstance(expr, ast.Attribute) and binding is not None:
             if any(self.project._others(binding.scope, expr.attr)):
                 return [None]
-        if binding is not None and len(binding.values) > 1 and _parameters(binding):
+        if binding is not None and len(binding.values) > 1 and parameters(binding):
             return [None]  # a parameter that is given another value
         return list(self.values._behind(module, expr))
 
@@ -237,54 +256,15 @@ class Passed:
                     return [None]
         return options
 
-    def _handed_over(self, module: Module, arg: ast.arg) -> list[Written]:
-        """All that may be passed for a parameter where not every call can be read.
-
-        That is anything given to a call of the function, or given along with it, as in `Thread(target=f, args=(x,))`.
-        """
-        project, function = self.project, module.parents[module.parents[arg]]
-        name = getattr(function, "name", "")
-        owner = module.scope(function)
-        makes = name == "__init__" and isinstance(owner, ast.ClassDef)
-        found: list[Written] = []
-        for each in {c.name for c in project._family(owner)} if makes else {name}:
-            for near, node in self._mentions.get(each, ()):
-                place = project.find_function(near, node)
-                if place is not None and place[1] is not function:
-                    continue  # another function with the same name
-                call = near.parents[node]
-                call = near.parents[call] if isinstance(call, ast.keyword) else call
-                pending = [*call.args, *(k.value for k in call.keywords)] if isinstance(call, ast.Call) else []
-                while pending:
-                    given = pending.pop()
-                    if isinstance(given, (ast.Tuple, ast.List)):
-                        pending += given.elts
-                    elif isinstance(given, ast.Starred):
-                        pending.append(given.value)
-                    elif isinstance(given, ast.Dict):
-                        pending += given.values
-                    elif given is not node:
-                        found.append((near, given))
-        return found
-
-    @cached_property
-    def _mentions(self) -> dict[str, list[tuple[Module, ast.expr]]]:
-        """Where the project's functions and classes are used, by their own names."""
-        project = self.project
-        names = project.functions.keys() | project.classes_named.keys()
-        found: dict[str, list[tuple[Module, ast.expr]]] = defaultdict(list)
-        for module in project.app_modules:
-            for node in module.nodes:
-                if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
-                    continue
-                own = node.attr if isinstance(node, ast.Attribute) else node.id
-                aliased = module.import_options.get(own, ()) if isinstance(node, ast.Name) else ()
-                for name in {own, *(origin.rpartition(".")[2] for origin in aliased)} & names:
-                    if project._may_call(module, node, name):
-                        found[name].append((module, node))
-        return found
-
     # -- Streamlit's session_state ---------------------------------------------------
+
+    def session_values(self, module: Module, expr: ast.AST) -> list[Written] | None:
+        """The values that reading a key of the session may give, or None if an expression does not do that."""
+        key = _session_key(module, expr)
+        if key is None:
+            return None
+        defaults = [(module, d) for d in expr.args[1:]] if isinstance(expr, ast.Call) else []
+        return [*self._session.get(key, []), *defaults]
 
     @property
     def _session_hidden(self) -> bool:
@@ -428,12 +408,6 @@ class Passed:
 
 def _adds_options(call: ast.Call) -> bool:
     return isinstance(call.func, ast.Attribute) and call.func.attr in LAYER_METHODS
-
-
-def _parameters(binding: Binding | None) -> list[ast.arg]:
-    """The parameters among the values of a name. One with a type is listed there by its annotation."""
-    places = [(v, binding.module.parents[v]) for v in binding.values] if binding is not None else []
-    return [place for pair in places for place in pair if isinstance(place, ast.arg)]
 
 
 def _is_session(module: Module, expr: ast.AST) -> bool:

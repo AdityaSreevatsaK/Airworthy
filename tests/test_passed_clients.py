@@ -69,6 +69,10 @@ def test_a_model_passed_to_an_agent_is_not_covered_by_limits_on_other_calls(tmp_
 
 SET, UNSET = ("def configure(client):\n    client.timeout = %s\n" % value for value in (45, None))
 MADE, MADE_LIMITED = "client = OpenAI()\n", "client = OpenAI(timeout=5)\n"
+EACH = "def configure(clients):\n    for c in clients: c.timeout = 45\n"
+ANY_KEY = "def configure(**options): options['c'].timeout = 45\n"
+HOLDER = "class S:\n    def go(self): self.client.timeout = 45\n"
+LAMBDA = "configure = lambda c: setattr(c, 'timeout', 45)\n"
 CLAUDE = "from langchain_anthropic import ChatAnthropic\n"
 UNSET_CLAUDE = "def configure(m):\n    m.default_request_timeout = None\nllm = ChatAnthropic(model='c', timeout=5)\n"
 
@@ -84,6 +88,20 @@ UNSET_CLAUDE = "def configure(m):\n    m.default_request_timeout = None\nllm = C
     (UNSET + MADE_LIMITED + "configure(client)\n" + CALL, 3, True, False),
     (UNSET + MADE + "client.timeout = 5\nconfigure(client)\n" + CALL, 3, True, False),
     (CLAUDE + UNSET_CLAUDE + "configure(llm)\nllm.invoke('x')\n", 4, True, False),
+    # It reaches the function in a collection, in an attribute set from outside its class, or through a lambda.
+    (EACH + MADE + "configure([client])\n" + CALL, 4, True, False),
+    (ANY_KEY + MADE + "def run(*a, **k): configure(*a, **k)\nrun(c=client)\n" + CALL, 3, True, False),
+    (EACH + MADE + "clients = []\nclients.append(client)\nThread(target=configure, args=(clients,)).start()\n" + CALL, 4, True, False),
+    (EACH + MADE + "def add(a, c): a.append(c)\nclients = []\nadd(clients, client)\nconfigure(clients)\n" + CALL, 4, True, False),
+    (HOLDER + MADE + "s = S()\ns.client = client\ns.go()\n" + CALL, 4, True, False),
+    (LAMBDA + MADE + "configure(client)\n" + CALL, 3, True, False),
+    (LAMBDA + MADE + "HOOKS = {'a': configure}\nfor hook in HOOKS.values(): hook(client)\n" + CALL, 3, True, False),
+    (EACH.replace("45", "None") + MADE_LIMITED + "configure([client])\n" + CALL, 3, True, False),
+    ("def a(c): b([c])\ndef b(cs):\n    for c in cs: a(c); c.timeout = 45\n" + MADE + "a(client)\n" + CALL, 5, True, False),
+    # Another item, object or argument is changed.
+    (ANY_KEY + MADE + "configure(a=client, c=other)\n" + CALL, 3, False, True),
+    (HOLDER + "class T: pass\n" + MADE + "s = S()\ns.client = other\ns.go()\nt = T()\nt.client = client\n" + CALL, 5, False, True),
+    ("configure = lambda a, c: setattr(c, 'timeout', 45)\n" + MADE + "configure(client, other)\n" + CALL, 3, False, True),
     # The client itself is not changed.
     (SET.replace("client.timeout", "print(client); other.timeout") + MADE + "configure(client)\n" + CALL, 4, False, True),
     (SET + MADE + "configure(client.with_options(max_retries=1))\n" + CALL, 4, False, True),
@@ -103,3 +121,27 @@ def test_a_function_is_told_from_another_with_the_same_name(tmp_path, other, cer
     (tmp_path / "app.py").write_text(app, encoding="utf-8")
     found = [f for f in scan(tmp_path).findings if f.rule_id == 1]
     assert [(f.possible, f.edit is not None) for f in found] == [(not certain, certain)]
+
+
+def test_code_too_tangled_to_follow_leaves_doubt(tmp_path, monkeypatch):
+    monkeypatch.setattr("airworthy.reach._MAX_STATES", 1)
+    (tmp_path / "app.py").write_text(SDK + EACH + MADE + "configure([other])\n" + CALL, encoding="utf-8")
+    assert {(f.possible, f.edit) for f in scan(tmp_path).findings if f.rule_id == 1} == {(True, None)}
+
+
+@pytest.mark.parametrize("before, value, line", [("", 45, 4), ("openai.timeout = 5\n", None, 3)])
+def test_a_function_that_is_given_the_openai_module_leaves_doubt(tmp_path, before, value, line):
+    code = f"import openai\ndef configure(api):\n    api.timeout = {value}\n{before}configure(openai); openai." + CALL.partition(".")[2]
+    (tmp_path / "app.py").write_text(code, encoding="utf-8")
+    found = [(f.line, f.possible, f.edit) for f in scan(tmp_path).findings if f.rule_id == 1]
+    assert found == [(line, True, None)]
+
+
+@pytest.mark.parametrize("code, expected", [
+    ("client = limited\ntry: go()\nfinally: client.timeout = None\n" + CALL, "certain"),
+    ("client = limited\nif x:\n    try: go()\n    finally: client.timeout = None\n" + CALL, "unchecked"),
+    ("client = plain\nif x:\n    with y: client.timeout = 5\n" + CALL, "unchecked"),
+    ("client = plain\nif x: client.timeout = 5\nelse: " + CALL, "unchecked"),
+])
+def test_a_change_counts_only_if_it_is_sure_to_run_before_the_call(timeouts, code, expected):
+    assert timeouts(SDK.replace("plain = OpenAI()\n", "" if "limited\n" in code else "plain = OpenAI()\n") + code) == [expected]

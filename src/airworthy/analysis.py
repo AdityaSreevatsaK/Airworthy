@@ -2577,6 +2577,8 @@ class Project:
         for value in module.lookup(func.value):
             if self._is_foreign(module, value.func if isinstance(value, ast.Call) else value):
                 return None  # an object of another package, whatever the project names its own methods
+        if self._classes_of(module, func.value) is None:
+            return None  # an object of unknown origin, which may have another method with that name
         methods = [(m, f, True) for m, f in self.functions[func.attr] if isinstance(m.scope(f), ast.ClassDef)]
         return methods or None
 

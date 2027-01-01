@@ -3,7 +3,7 @@
 Last updated 1 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 743 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 766 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
 baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
 pass.
@@ -117,8 +117,7 @@ Settings changed after a client or model is made:
 - `client.timeout = 20`, `setattr(client, "timeout", 20)` and
   `object.__setattr__(client, "timeout", 20)` are read. Other ways are not seen, so a finding can be
   wrong: `client.__setattr__(...)`, `patch.object`, writing to `client.__dict__` or `vars(client)`,
-  `setattr` under another name, and a project function that does the setting for an object that is
-  not a parameter or a followed client.
+  and `setattr` under another name.
 - The last change that is sure to run before a call wins. Where the order cannot be seen and the
   values disagree on whether there is a limit, the setting is listed as "could not be checked".
   That happens with changes in different functions, such as `__init__` and another method, in
@@ -136,8 +135,14 @@ Settings changed after a client or model is made:
   - in a different function from the one that makes the model, if other functions use it, as when
     `main()` sets it and then calls `ask()`
   - after a call in a loop.
-- If a project function changes `timeout` on an SDK client it is given, or `default_request_timeout`
-  on a `ChatAnthropic`, whether that happens before the AI call is not followed:
+- A file imported between making a client or model and changing its timeout may use it first, so the
+  timeout is listed as "could not be checked", even if that file never does.
+- If a client is made with a limit that is later set to `None`, and no AI call in sight uses it, the
+  change is listed as "possible".
+- If a project function or `lambda` changes `timeout` on an SDK client or the `openai` module, or
+  `default_request_timeout` on a `ChatAnthropic`, whether that happens before the AI call is not
+  followed. The same goes for a client that it gets in a list, tuple, dictionary, `*args` or
+  `**kwargs`, or through an attribute, also one set from outside its class:
   - A missing limit where the client is made is always "possible", even if the function plainly sets
     one first, and `fix` does not add one.
   - A limit that the function takes away is always "possible", and is listed at the line that does it.
@@ -145,9 +150,16 @@ Settings changed after a client or model is made:
     limit back afterwards, it is still listed.
   - If not every call of the function can be read, as when it has a decorator or is given to a thread,
     anything passed in a call of it, or along with it, counts as possibly changed.
+  - Objects of one class are not told apart. If `a.client` and `b.client` are two clients, a change
+    made through `b` also leaves doubt about the first. An attribute of an object of unknown class is
+    matched by its name alone.
+  - If such changes lead through too much code to follow, as in some functions that call themselves
+    with nested lists, any client or model in the project counts as possibly changed.
 - Such a change is not seen, so a missing limit can wrongly be certain and `fix` can add one that is
-  replaced, if the client reaches the function in a list or `*args`, as the `openai` module itself, or
-  through an attribute set from outside its class. The same goes for a `lambda` that makes the change.
+  replaced, if it is made by an object that is called like a function (`__call__`), by a `lambda` that
+  another `lambda` returns, by a function that only another package calls, as after
+  `@hooks.register`, on a client unpacked from a named tuple, as in `client, n = pair`, or on the
+  `openai` module from `importlib.import_module`.
 - A copy with its own limit, as in `fast = client.with_options(timeout=5)`, is taken to keep it, so a
   later `fast.timeout = None` is missed.
 - `model.timeout = 45` on a `ChatAnthropic` is ignored. The library raises `ValueError` for it.
