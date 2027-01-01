@@ -1025,6 +1025,8 @@ _Provider = tuple[Module, ast.AST, "Binding | None", "ast.AST | None"]
 _MAX_BASES = 100  # classes looked at above one class, before giving up
 # Something that another class or other code gives an attribute: its file, and a value or the method that returns it.
 _Rival = tuple[Module, ast.AST]
+# For a call of a project function, what that returns, or None if it cannot be seen.
+_Results = Callable[[Module, ast.expr], list[tuple[Module, ast.AST]] | None]
 # How often the target of one question may change while a cycle is worked out.
 _MAX_CHANGES = 8
 
@@ -2646,7 +2648,9 @@ class Project:
             return True
         return None if None in run or method in run else False
 
-    def _methods_of_call(self, module: Module, func: ast.expr) -> set[ast.AST | str | None]:
+    def _methods_of_call(
+        self, module: Module, func: ast.expr, results: _Results | None = None,
+    ) -> set[ast.AST | str | None]:
         """What _methods_run gives for a call of `x.name`, also if it is `super().name` or a function in a file."""
         found = self.find_function(module, func)
         if found is not None:
@@ -2658,13 +2662,16 @@ class Project:
             if around is not None and given and _last_name(given[0]) != around.name:
                 around = None  # super(Other, self) starts from another class
             return {self._method_run(around, func.attr, inherited=True)} if around is not None else {None}
-        return self._methods_run(module, func.value, func.attr)
+        return self._methods_run(module, func.value, func.attr, results)
 
-    def _methods_run(self, module: Module, holder: ast.expr, name: str) -> set[ast.AST | str | None]:
+    def _methods_run(
+        self, module: Module, holder: ast.expr, name: str, results: _Results | None = None,
+    ) -> set[ast.AST | str | None]:
         """The methods that `holder.name()` may run, with _NOT_OURS for an object that is not from the project.
 
         None stands for something out of sight. A subclass may stand in for the class of `self` or of an
-        annotation, but not for one that is called to make the object.
+        annotation, but not for one that is called to make the object. `results` gives what a project function
+        returns, for a caller that wants to look through those.
         """
         run: set[ast.AST | str | None] = set()
         pending: list[tuple[Module, ast.AST]] = [(module, holder)]
@@ -2689,6 +2696,8 @@ class Project:
             elif (place := self._find(near, maker, classes=True)) is not None:
                 known = not self._is_renamed(*place) and not (made and self._may_make_another(place[1]))
                 run.add(self._method_run(place[1], name) if known else None)
+            elif made and results is not None and (returned := results(near, maker)) is not None:
+                pending += returned
             elif made:
                 # One that is given something, as in `Retrying(model)`, may pass the call on to it.
                 foreign = self._is_foreign(near, maker) and _last_name(maker)[:1].isupper()

@@ -3,7 +3,7 @@
 Last updated 1 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 830 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 854 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
 baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
 pass. One scan case was written when litellm was not supported. Its expectations for that call were
@@ -205,9 +205,22 @@ Rules:
   to catch errors. Functions stay "possible" under a decorator that comes from another package, takes
   arguments, retries, or runs the function only under a condition. So do calls inside a lambda or
   generator expression in any decorated function, even one that is used up before the function ends.
-  Errors handled inside the nodes of a LangGraph graph are not credited to `graph.invoke(...)`, so
-  that call is still reported. An AI call in a node stays "possible" even if errors are caught where
-  the graph is run.
+  An AI call in the node of a LangGraph graph stays "possible" even if errors are caught where the graph
+  is run. Errors handled inside the nodes are credited to `graph.invoke(...)` only in the plain cases
+  described in the README, so it is still reported, although they are all handled, if:
+  - the nodes' own errors are caught further up than the function that runs the graph
+  - a node is a `ToolNode`, another graph, a method, a generator, or made by a function that is called
+    or by another package, or the graph is run with `stream` or `batch`
+  - a node uses something that Airworthy does not know, such as `requests`, `asyncio`, `getattr` or a
+    search in a vector store, even if it runs no AI model
+  - a function that can fail on an AI call also raises an error of another kind, for any reason, that the
+    code around the graph does not catch.
+
+  Such a call is wrongly credited if a plain HTTP request in a node (`urllib.request.urlopen`) fails with
+  an `http.client.HTTPException`, as for a reply that is cut off, where only `OSError` is caught.
+  Nor are two rare things seen: a function of another package that the type of the graph's state names, and a
+  node replaced in the compiled graph, as in `graph.nodes["ask"] = other`.
+
   If a method shares its name with another function or method in the project, its callers count only
   where the code shows which class the object is from. The finding stays "possible", although every
   real caller may catch the error, if a call with that name that does not catch it is on:

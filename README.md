@@ -93,6 +93,15 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
   caller can be seen and none of them catches it. Raising it again without logging it does not
   count. For streamed answers, the place where the stream is read is checked too, because errors can
   occur part-way through.
+- **Rule 2, graphs:** errors handled inside the nodes of a LangGraph graph count for `graph.invoke(...)`
+  and `graph.ainvoke(...)` if all of these can be seen. Otherwise the call is judged by the code around it
+  alone, and the finding is "possible":
+  - the graph is built in one function or file, as for rule 8 below, and its nodes and path functions are
+    functions of the project
+  - every failed AI call that they can reach is either dealt with there, or ends in an error that the code
+    around `graph.invoke` catches, in the same function. An error that is caught and ignored does not count
+  - every object, function and error type on the way can be followed. An AI call on an object that cannot
+    be followed counts only inside `except Exception`.
 - **Rule 3:** the Anthropic SDK does not make a call without `max_tokens`, and `ChatAnthropic`
   always sets a limit itself, so this rule does not apply to them.
 - **Rule 4:** a call whose failures are logged but whose successes are not is still reported. Any
@@ -284,7 +293,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
   settings, `passed.py` for clients passed as parameters, `reach.py` for the clients that a changed
   setting may belong to, `deadlines.py` and `futures.py` for limits set around a call, `tracing.py` for
-  tracing of the whole app, `loops.py` for hand-written agent loops and `graphs.py` for LangGraph graphs.
+  tracing of the whole app, `loops.py` for hand-written agent loops, `graphs.py` for LangGraph graphs and
+  `node_errors.py` for errors inside their nodes.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.
