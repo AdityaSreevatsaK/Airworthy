@@ -632,6 +632,112 @@ def test_error_handling(tmp_path, expected, code):
     assert judge(tmp_path, 2, SAFE + code) == expected
 
 
+MODEL = SAFE + """class Mailer:
+    def send(self, q): return len(q)
+class Model:
+    def send(self, q):
+        try: return ASK
+        except openai.RateLimitError: return None
+""".replace("ASK", ASK)
+
+
+@pytest.mark.parametrize("expected, code", cases("""
+#: ok the caller of the right one catches the rest
+model = Model()
+try: model.send(1)
+except Exception: print('sorry')
+Mailer().send('a')
+#: possible the caller of the right one does not
+try: Mailer().send('a')
+except Exception: print('sorry')
+Model().send(1)
+#: possible only the other one has a caller that catches
+def f(model): model.send(1)
+try: Mailer().send('a')
+except Exception: print('sorry')
+#: possible an object out of sight does not prove anything
+def f(thing):
+    try: thing.send(1)
+    except Exception: print('sorry')
+#: possible the name may hold either
+def f(x):
+    if x: tool = Model()
+    else: tool = Mailer()
+    try: tool.send(1)
+    except Exception: print('sorry')
+#: ok a subclass with its own method does not run this one
+class Fake(Model):
+    def send(self, q): return 'x'
+Fake().send(1)
+try: Model().send(1)
+except Exception: print('sorry')
+#: possible super runs this one
+class Louder(Model):
+    def send(self, q): return super().send(q)
+Louder().send(1)
+try: Model().send(1)
+except Exception: print('sorry')
+#: possible self may be of a subclass with its own method
+class Service(Model):
+    def run(self):
+        try: self.send(1)
+        except Exception: print('sorry')
+class Fake(Service):
+    def send(self, q): return 'x'
+Fake().run()
+#: possible making the object runs __init__ too
+class Mail:
+    def __init__(self, q): self.q = q
+class Talk:
+    def __init__(self, q): self.a = ASK
+class Safe(Talk):
+    def __init__(self, q):
+        try: super().__init__(q)
+        except Exception: print('sorry')
+Talk(1)
+#: possible a base class may put a safe function in its place
+class Base:
+    def __init__(self, safe): self.say = safe
+class Mail:
+    def say(self, q): return q
+class Talk(Base):
+    def say(self, q): return ASK
+Talk(safe).say(1)
+#: possible the object comes from __enter__
+class Box(Mailer):
+    def __enter__(self): return Model()
+    def __exit__(self, *error): pass
+try: Model().send(1)
+except Exception: print('sorry')
+with Box() as x: x.send(1)
+#: possible the name may be from another package
+try: from theirs import tool
+except ImportError: tool = Mailer()
+try: Model().send(1)
+except Exception: print('sorry')
+tool.send(1)
+#: possible the method is also looked up by its name
+try: Model().send(1)
+except Exception: print('sorry')
+getattr(Model(), 'send')(1)
+#: possible self is a parameter like any other
+class Service(Mailer):
+    @staticmethod
+    def run(self): self.send(1)
+try: Model().send(1)
+except Exception: print('sorry')
+Service.run(Model())
+"""))
+def test_callers_of_a_method_that_shares_its_name(tmp_path, expected, code):
+    assert judge(tmp_path, 2, MODEL + code) == expected
+
+
+def test_an_unhandled_caller_is_certain_only_if_it_is_plainly_on_the_right_object(tmp_path):
+    code = MODEL.replace("        try: return", "        return").replace("        except openai.RateLimitError: return None\n", "")
+    assert judge(tmp_path, 2, code + "Model().send(1)") == "certain"
+    assert judge(tmp_path, 2, code + "def f(x): x.send(1)\nMailer().send('a')") == "possible"
+
+
 GUARDED = SAFE + """either = AsyncOpenAI(timeout=20) if x else client
 def guarded(run):
     def inner(*args):
