@@ -24,10 +24,14 @@ _DYNAMIC = ("eval", "exec", "globals", "locals", "vars")  # they can change a gr
 _LEAVES_INNER_GRAPH = ("PARENT", "ParentCommand", "__parent__", "langgraph_supervisor", "langgraph_swarm")
 _KNOWN_PACKAGES = sys.stdlib_module_names | SUPPORTED_PACKAGES | {"pydantic"}  # they run no graph of their own
 
+_Step = tuple[ast.Call, dict[str, ast.expr]]
+
 
 @dataclass
 class Graph:
+    schemas: list[ast.expr] = field(default_factory=list)  # the types that StateGraph is given
     nodes: list[ast.expr] = field(default_factory=list)
+    routers: list[ast.expr] = field(default_factory=list)  # functions that choose the next node
     edges: dict[str, list[str]] | None = field(default_factory=dict)  # None if one of them cannot be read
     sure: dict[str, list[str]] = field(default_factory=dict)  # without those that may never be taken
 
@@ -43,7 +47,7 @@ class Graphs:
 
     def loop(self, module: Module, compiled: ast.Call) -> list[str] | None:
         """The way round if the edges lead back to a node, [] if the graph cannot loop, or None if that is unclear."""
-        graph = self._graph(module, compiled)
+        graph = self.graph(module, compiled)
         if graph is None or graph.edges is None:
             return None
         if _way_round(graph.edges):
@@ -52,13 +56,13 @@ class Graphs:
             return None
         return [] if all(self._stays(module, node) for node in graph.nodes) else None
 
-    def _graph(self, module: Module, compiled: ast.Call) -> Graph | None:
+    def graph(self, module: Module, compiled: ast.Call) -> Graph | None:
         """The graph behind `builder.compile()`, or None if something may be done to it that cannot be read."""
-        steps = self._steps(module, compiled)
-        return self._built(module, steps) if steps is not None else None
+        found = self._steps(module, compiled)
+        return self._built(module, *found) if found is not None else None
 
-    def _steps(self, module: Module, compiled: ast.Call) -> list[tuple[ast.Call, dict[str, ast.expr]]] | None:
-        """The calls that build a graph, with the values of loop variables in each.
+    def _steps(self, module: Module, compiled: ast.Call) -> tuple[ast.Call, list[_Step]] | None:
+        """The call that makes a StateGraph, and those that add to it with the values of loop variables in each.
 
         The builder has to be a variable that is only used to add to the graph and to compile it, in the
         function or file that makes it.
@@ -66,7 +70,7 @@ class Graphs:
         assert isinstance(compiled.func, ast.Attribute)
         name = _chain(compiled.func.value)[0]
         binding = module.binding(name)
-        if not isinstance(name, ast.Name) or binding is None or self._is_dynamic(module):
+        if not isinstance(name, ast.Name) or binding is None or self.is_dynamic(module):
             return None
         scope, made = binding.scope, self._only_value(binding)
         elsewhere = isinstance(scope, ast.Module) and self._mentions.get(name.id, set()) - {module}
@@ -77,7 +81,7 @@ class Graphs:
         alone = isinstance(assigned, ast.AnnAssign) or isinstance(assigned, ast.Assign) and len(assigned.targets) == 1
         if not alone or not isinstance(first, ast.Call) or not _is_from_langgraph(module, first.func, "StateGraph"):
             return None
-        steps: list[tuple[ast.Call, dict[str, ast.expr]]] = [(call, {}) for call in calls]
+        steps: list[_Step] = [(call, {}) for call in calls]
         for use in module.uses(None if isinstance(scope, ast.Module) else scope)[name.id]:
             if module.binding(use) is not binding:
                 continue
@@ -92,10 +96,10 @@ class Graphs:
             if any(_position(call) > _position(compiled) for call in added):
                 return None  # it is changed after this
             steps += [(call, values) for values in rounds or () for call in added]
-        return steps
+        return first, steps
 
-    def _built(self, module: Module, steps: list[tuple[ast.Call, dict[str, ast.expr]]]) -> Graph | None:
-        graph = Graph()
+    def _built(self, module: Module, made: ast.Call, steps: list[_Step]) -> Graph | None:
+        graph = Graph(schemas=[*made.args, *(option.value for option in made.keywords)])
         for call, values in steps:
             method, given = attr_name(call), [_value(arg, values) for arg in call.args]
             options = {option.arg for option in call.keywords}
@@ -110,6 +114,7 @@ class Graphs:
                 # A node that waits for several others may not run again.
                 sure = after if before is not None and len(before) == 1 else None
             elif method == "add_conditional_edges" and len(given) in (2, 3) and options <= {"path_map"}:
+                graph.routers.append(given[1])
                 path_map = given[2] if len(given) == 3 else keyword(call, "path_map")
                 after, sure = self._destinations(module, given[1], path_map, values)
             else:
@@ -127,7 +132,7 @@ class Graphs:
     ) -> tuple[list[str] | None, list[str]]:
         """Where a router can lead, or None if that is not written out, and those that it is not known to leave out."""
         returned = ["tools", _END] if _is_from_langgraph(module, router, "tools_condition") else None
-        found = self._plain(module, router)
+        found = self.plain(module, router)
         if returned is None and found is not None:
             options = [option for value in _returned(*found) for option in _options(value)]
             names = [_names(found[0], option, {}) for option in options]
@@ -152,9 +157,9 @@ class Graphs:
         if isinstance(node, ast.Call) and _is_from_langgraph(module, node.func, "ToolNode"):
             tools = node.args[0] if len(node.args) == 1 and not node.keywords else None
             return isinstance(tools, ast.List) and all(
-                self._returns_data(self._plain(module, item, tool=True)) for item in tools.elts
+                self._returns_data(self.plain(module, item, _TOOL)) for item in tools.elts
             )
-        return self._returns_data(self._plain(module, node))
+        return self._returns_data(self.plain(module, node))
 
     def _returns_data(self, found: Written | None) -> bool:
         if found is None:
@@ -165,8 +170,8 @@ class Graphs:
             self._data_only[code] = data_only and self._agent_runs.isdisjoint(ast.walk(code))
         return self._data_only[code]
 
-    def _plain(self, module: Module, expr: ast.expr, tool: bool = False) -> Written | None:
-        """The lambda or undecorated project function that an expression certainly stands for. A tool may have @tool."""
+    def plain(self, module: Module, expr: ast.expr, decorators: tuple[str, ...] = ()) -> Written | None:
+        """The lambda or project function that an expression certainly stands for, if it has no other decorators."""
         if isinstance(expr, ast.Lambda):
             return module, expr
         found = self.project.find_function(module, expr) if isinstance(expr, (ast.Name, ast.Attribute)) else None
@@ -177,8 +182,8 @@ class Graphs:
         replaced = function.name in self._reassigned or any(place in names for names in (
             home.bindings, home.sharers, home.class_defs, self.project.set_from_outside,
         ))
-        plain = all(tool and home.qualname(d) in _TOOL for d in function.decorator_list)
-        if replaced or not plain or self._is_dynamic(home) or None in _returned(*found):
+        plain = all(decorator_name(home, d) in decorators for d in function.decorator_list)
+        if replaced or not plain or self.is_dynamic(home) or None in _returned(*found):
             return None
         return found
 
@@ -257,7 +262,7 @@ class Graphs:
         certain = len(values) == 1 and not changed and place not in self.project.set_from_outside
         return values[0] if certain and not isinstance(binding.scope, ast.ClassDef) else None
 
-    def _is_dynamic(self, module: Module) -> bool:
+    def is_dynamic(self, module: Module) -> bool:
         """Whether names in a file may stand for something other than what it shows."""
         if module not in self._dynamic:
             self._dynamic[module] = (
@@ -265,6 +270,13 @@ class Graphs:
                 or any(_is_recaptured(module, node) for node in module.nodes)
             )
         return self._dynamic[module]
+
+
+def decorator_name(module: Module, decorator: ast.expr) -> str:
+    """The imported name of a decorator, with () after it if it is given options, as in `@lru_cache(maxsize=8)`."""
+    if isinstance(decorator, ast.Call):
+        return f"{module.qualname(decorator.func)}()"
+    return module.qualname(decorator) or ""
 
 
 def _way_round(edges: dict[str, list[str]]) -> list[str] | None:

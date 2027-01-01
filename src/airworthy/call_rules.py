@@ -28,6 +28,7 @@ from .graphs import Graphs
 from .litellm_calls import callbacks_of, catches_litellm, streams_by_place
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
 from .loops import Ends, Loop, is_endless, loop_ends, loop_test
+from .node_errors import NodeErrors
 from .tracing import Recorded, Tracing, names_instrumentor
 from .values import MISSING, Calls, Change, Option, Values
 
@@ -1148,6 +1149,7 @@ def check_failures(project: Project, values: Values) -> list[Finding]:
                           "A caller that could not be traced may handle them.",
         Handling.NO: "Errors from this AI call are caught but raised again, and nothing after that handles them.",
     }
+    nodes = NodeErrors(project, Graphs(project), is_log_call)
     stream_fix = "Read the stream inside the same try block as the call, and decide what the user sees if it stops early."
     for call in project.calls:
         if call.target.has_fallbacks:
@@ -1170,6 +1172,8 @@ def check_failures(project: Project, values: Values) -> list[Finding]:
                     2, "high", call.module.rel, call.node.lineno, text, stream_fix,
                     possible or not call.visibly_streams,
                 ))
+            continue
+        if call.target.api == "graph" and result != Handling.SWALLOWED and nodes.handled(call):
             continue
         message = messages[result]
         if result in (Handling.UNKNOWN, Handling.NO) and _raised_again_here(call.module, call.node):
