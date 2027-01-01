@@ -167,6 +167,8 @@ class Tracing:
                 given = {node.arg} if isinstance(node, ast.keyword) else {_text(node)}
                 if (_names(module, node) | given) & _SWITCHES_OFF or "uninstrument" in given:
                     return False
+                if isinstance(node, ast.Call) and self._replaces_exporter(module, node):
+                    return False
                 if not isinstance(node, ast.Attribute):
                     continue
                 if node.attr == "shutdown" and self._is_tracing(module, node.value):
@@ -174,6 +176,17 @@ class Tracing:
                 if node.attr == "uninstrument" and not self._is_other_instrumentor(module, node.value):
                     return False
         return True
+
+    def _replaces_exporter(self, module: Module, call: ast.Call) -> bool:
+        """Whether a processor that may export nothing takes the place of the one from Phoenix's `register()`."""
+        return attr_name(call) == "add_span_processor" and self._has_phoenix and not self._exports(module, call)
+
+    @cached_property
+    def _has_phoenix(self) -> bool:
+        return any(
+            origin.partition(".")[0] == "phoenix"
+            for m in self.project.app_modules for some in m.import_options.values() for origin in some
+        )
 
     def _is_tracing(self, module: Module, expr: ast.expr) -> bool:
         name = expr.attr if isinstance(expr, ast.Attribute) else getattr(expr, "id", "")

@@ -3,7 +3,7 @@
 Last updated 1 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 765 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 768 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
 baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
 pass.
@@ -173,10 +173,10 @@ Rules:
   the AI call ends. It is credited all the same, so these are not reported: threads that pile up until
   the executor has none left, and a script that cannot end until the call does. The finding stays
   "possible" if futures are kept in a list, returned or passed on, if the executor comes from a
-  parameter or another package, or if `result` is asked again in a loop. A method handed over directly,
-  as in `pool.submit(client.chat.completions.create, ...)`, is still "could not be checked".
-  `ChatAnthropic(timeout=0)` counts as a limit, but the library ignores it and
-  waits up to 10 minutes. A limit on the `http_client` given to `ChatAnthropic` is credited to its
+  parameter or another package, or is given to other code or another name, or if `result` is asked
+  again in a loop. A method handed over directly, as in
+  `pool.submit(client.chat.completions.create, ...)`, is still "could not be checked".
+  `ChatAnthropic(timeout=0)` counts as a limit, but the library ignores it and waits up to 10 minutes. A limit on the `http_client` given to `ChatAnthropic` is credited to its
   async calls too, which do not use it.
 - **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
   "possible" even if their errors are handled. Context managers from other packages are assumed not

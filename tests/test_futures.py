@@ -25,6 +25,11 @@ def answer(q):
                 "    finally: pool.shutdown()"),
     ("ok", "pool = ThreadPoolExecutor()\n    try: return pool.submit(ask, q).result(timeout=20)\n"
            "    finally: pool.shutdown(wait=False)"),
+    # Other code may shut the executor down, and wait.
+    ("possible", "own = ThreadPoolExecutor()\n    try: return own.submit(ask, q).result(timeout=20)\n"
+                 "    finally: stop(own)\ndef stop(executor): executor.shutdown()"),
+    ("possible", "try: return pool.submit(ask, q).result(timeout=20)\n    finally: close()\n"
+                 "def close(): pool.shutdown()"),
     # Asking again and again is no limit.
     ("possible", "f = pool.submit(ask, q)\n    while True:\n        try: return f.result(timeout=1)\n"
                  "        except TimeoutError: print('waiting')"),

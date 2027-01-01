@@ -165,7 +165,8 @@ credits an instrumentor only with the calls in this table.
   out a tracer whose spans do nothing, and `TracerProvider` of `opentelemetry-sdk` 1.46.2 starts with no
   span processor, so its spans go nowhere. That is why rule 4 also looks for an exporter.
   `phoenix.otel.register()` (`arize-phoenix-otel` 0.17.5) always adds one, and sets the provider for the
-  whole app unless `set_global_tracer_provider=False`.
+  whole app unless `set_global_tracer_provider=False`. A processor added to that provider later takes the
+  place of its own, so the calls are then credited only if the new one plainly exports.
 - Only the first `set_tracer_provider` counts, and a second `instrument()` does nothing.
 - `uninstrument()`, `suppress_tracing`, `suppress_instrumentation`, a sampler and the variables
   `OTEL_SDK_DISABLED` and `OTEL_TRACES_SAMPLER` can all leave calls out.

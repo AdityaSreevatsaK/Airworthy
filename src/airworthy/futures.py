@@ -172,6 +172,10 @@ class Futures:
         if any(isinstance(p, (ast.While, ast.For)) and p not in given for p in around):
             answer = Wait.PERHAPS  # it may wait for the same work again
         calls = {each[1] for each in made if each is not None}
+        code = list(ast.walk(function or module.tree))
+        if name and any(_last_name(n) == name and _is_handed_on(module, n) for n in code):
+            answer = Wait.PERHAPS  # other code may shut it down
+        called = {attr_name(n) for n in code if isinstance(n, ast.Call)}
         for home in {module, *(each[0] for each in made if each is not None)}:
             for node in home.nodes:
                 if isinstance(node, ast.withitem) and (
@@ -186,13 +190,24 @@ class Futures:
                         answer = min(answer, Wait.UNLIMITED if here else Wait.PERHAPS)
                 elif isinstance(node, ast.Call) and attr_name(node) == "shutdown" and _waits(node) and (
                     name and isinstance(node.func, ast.Attribute) and _last_name(node.func.value) == name
-                    and home is module and home.function(node) is function
                 ):
-                    always = any(
-                        isinstance(p, ast.Try) and any(node in ast.walk(s) for s in p.finalbody) for p in around
-                    )
-                    answer = min(answer, Wait.UNLIMITED if always else Wait.PERHAPS)
+                    place = home.function(node)
+                    if place is function and home is module:
+                        always = any(
+                            isinstance(p, ast.Try) and any(node in ast.walk(s) for s in p.finalbody) for p in around
+                        )
+                        answer = min(answer, Wait.UNLIMITED if always else Wait.PERHAPS)
+                    elif place is not None and place.name in called:  # such as self.close()
+                        answer = min(answer, Wait.PERHAPS)
         return answer
+
+
+def _is_handed_on(module: Module, executor: ast.AST) -> bool:
+    """Whether an executor is given to other code or gets another name."""
+    parent = module.parents[executor]
+    return isinstance(parent, (ast.Call, ast.keyword)) and getattr(parent, "func", None) is not executor or (
+        isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and parent.value is executor
+    )
 
 
 def _waits(shutdown: ast.Call) -> bool:

@@ -40,6 +40,9 @@ def judge(folder, files):
     # Nothing exports the records.
     ("possible", {"app.py": OTEL + "OpenAIInstrumentor().instrument(tracer_provider=provider)\n" + BOT + RUN}),
     ("possible", {"app.py": ON.replace("register()\n", "") + BOT + RUN}),
+    # The new processor takes the place of the one that exports.
+    ("possible", {"app.py": "from quiet import Quiet\n" + BOT
+                  + ON.replace("register()\n", "register().add_span_processor(Quiet())\n") + RUN}),
     # It may not be on when the call is made.
     ("possible", {"app.py": IN_A_FUNCTION + BOT + RUN}),
     ("possible", {"app.py": "import os\n" + ON.replace("\nOpen", "\nif os.getenv('T'): Open") + BOT + RUN}),
