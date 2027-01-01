@@ -28,6 +28,7 @@ pip install -e ".[dev]"              # also needed for the demo and the tests
 ```
 airworthy scan PATH                  # terminal summary and an HTML report
 airworthy scan PATH -o report.html   # choose where the report goes
+airworthy scan PATH --pdf report.pdf # save the report as a PDF instead
 airworthy fix PATH                   # review fixes one at a time
 airworthy fix PATH --only timeout --timeout 20
 airworthy fix PATH --only tokens --max-tokens 1500
@@ -48,6 +49,12 @@ line by line, and asks each of the ten checks as a question, with these results:
 Each finding is marked "Easy fix" if `airworthy fix` can propose the change, and "Needs a developer" if
 not. The report shows the `airworthy fix` command with the path as you typed it for the scan, so check
 the path before you share the report.
+
+`--pdf` needs Microsoft Edge, Chrome or Chromium on the computer. It runs the browser without a window,
+with a temporary profile and no network access. Add `-o` to get the HTML report as well. An existing PDF is
+replaced only if Airworthy made it and it has not been changed since, for example by adding notes. If no PDF
+can be made, open the HTML report in a browser and print it. A Chromium installed as a snap may not be able to
+read the temporary files.
 
 ## Demo script
 
@@ -311,7 +318,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `report_text.py` writes the terminal summary, and `report_html.py` the HTML report, with its styles in
-  `report_style.py`.
+  `report_style.py`. `report_pdf.py` saves it as a PDF.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.
 
 ## Related work

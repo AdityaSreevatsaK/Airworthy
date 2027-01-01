@@ -8,7 +8,7 @@ import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, report_html, report_text
+from . import __version__, report_html, report_pdf, report_text
 from .call_rules import FixOptions
 from .fixer import KINDS, FixError, Plan, create_helper, diff, helper_text, make_plan, render, write_change
 from .privacy import hide_in_source, one_line, redact
@@ -58,8 +58,13 @@ def _parser() -> argparse.ArgumentParser:
     scan_cmd = commands.add_parser("scan", help="grade a project and write an HTML report")
     scan_cmd.add_argument("path", type=Path)
     scan_cmd.add_argument(
-        "-o", "--output", type=Path, default=Path("airworthy-report.html"),
-        help="where to write the report (default: airworthy-report.html in the current folder)",
+        "-o", "--output", type=Path,
+        help="where to write the HTML report (default: airworthy-report.html in the current folder, or no HTML "
+        "report if only --pdf is given)",
+    )
+    scan_cmd.add_argument(
+        "--pdf", type=Path, metavar="FILE",
+        help="save the report as a PDF, using an installed Microsoft Edge, Chrome or Chromium",
     )
     fix_cmd = commands.add_parser("fix", help="propose fixes and apply the ones you accept")
     fix_cmd.add_argument("path", type=Path)
@@ -87,14 +92,38 @@ def _fail(message: str) -> int:
 def _scan(args: argparse.Namespace) -> int:
     result = scan(args.path)
     print(report_text.render(result))
-    output: Path = args.output
+    html = report_html.render(result)
+    if args.output or not args.pdf:
+        code = _write_html(result, html, args.output or Path("airworthy-report.html"))
+        if code:
+            return code
+    return _write_pdf(result, html, args.pdf) if args.pdf else 0
+
+
+def _write_html(result: ScanResult, html: str, output: Path) -> int:
     try:
         if output.exists() and report_html.MARKER not in output.read_text("utf-8", errors="replace"):
             return _fail(f"{output} exists and is not an Airworthy report, so it was not replaced. Use --output.")
-        output.write_text(report_html.render(result), encoding="utf-8")
+        output.write_text(html, encoding="utf-8")
     except OSError as exc:
         return _fail(f"could not write the report to {output} ({type(exc).__name__})")
     print(clean_line(result, f"HTML report: {output.resolve()}"))
+    return 0
+
+
+def _write_pdf(result: ScanResult, html: str, output: Path) -> int:
+    try:
+        report_pdf.write(html, output)
+    except FileExistsError:
+        return _fail(f"{output} exists and is not an unchanged Airworthy PDF, so it was not replaced. Choose another file.")
+    except report_pdf.PdfError as exc:
+        return _fail(
+            f"no PDF was saved: {exc}. Instead, save the HTML report with --output, open it in a browser and print "
+            "it to PDF."
+        )
+    except OSError as exc:
+        return _fail(f"could not write the PDF to {output} ({type(exc).__name__})")
+    print(clean_line(result, f"PDF report: {output.resolve()}"))
     return 0
 
 
