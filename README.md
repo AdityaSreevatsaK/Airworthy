@@ -28,6 +28,7 @@ pip install -e ".[dev]"              # also needed for the demo and the tests
 ```
 airworthy scan PATH                  # terminal summary and an HTML report
 airworthy scan PATH -o report.html   # choose where the report goes
+airworthy scan PATH --pdf report.pdf # save the report as a PDF instead
 airworthy fix PATH                   # review fixes one at a time
 airworthy fix PATH --only timeout --timeout 20
 airworthy fix PATH --only tokens --max-tokens 1500
@@ -35,6 +36,12 @@ airworthy fix PATH --only tokens --max-tokens 1500
 
 The report is written to `airworthy-report.html` in the current folder unless you choose another
 place. An existing file is replaced only if it is an earlier Airworthy report.
+
+`--pdf` needs Microsoft Edge, Chrome or Chromium on the computer. It runs the browser without a window,
+with a temporary profile and no network access. Add `-o` to get the HTML report as well. An existing PDF is
+replaced only if Airworthy made it and it has not been changed since, for example by adding notes. If no PDF
+can be made, open the HTML report in a browser and print it. A Chromium installed as a snap may not be able to
+read the temporary files.
 
 ## Demo script
 
@@ -295,6 +302,7 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   setting may belong to, `deadlines.py` and `futures.py` for limits set around a call, `tracing.py` for
   tracing of the whole app, `loops.py` for hand-written agent loops, `graphs.py` for LangGraph graphs and
   `node_errors.py` for errors inside their nodes.
+- `report_text.py`, `report_html.py` and `report_pdf.py` write the reports.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.
