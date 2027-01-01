@@ -50,7 +50,8 @@ def grade(
     notes = []
     if unread_files:
         notes.append(
-            f"Incomplete: {unread_files} file(s) or folder(s) could not be read, so problems in them are not counted."
+            ("Incomplete: 1 file or folder could not be read, so problems in it are not counted." if unread_files == 1
+             else f"Incomplete: {unread_files} files or folders could not be read, so problems in them are not counted.")
             + (" The grade cannot be higher than C." if ai_calls else "")
         )
     if ai_calls == 0:
@@ -68,8 +69,11 @@ def grade(
     if unchecked:
         score = min(score, UNCHECKED_CEILING)
         notes.append(
-            f"{unchecked} setting(s) or safeguard(s) could not be checked and are listed in this report. "
-            "They are not counted as gaps, but the grade cannot be higher than B."
+            ("1 setting or safeguard could not be checked and is listed in this report. It is not counted as a gap, "
+             if unchecked == 1 else
+             f"{unchecked} settings or safeguards could not be checked and are listed in this report. "
+             "They are not counted as gaps, ")
+            + "but the grade cannot be higher than B."
         )
     held_back = bool(unread_files) and score > UNREAD_CEILING
     if held_back:

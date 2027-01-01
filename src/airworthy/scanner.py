@@ -29,6 +29,7 @@ class ScanResult:
     unchecked: list[Unchecked]  # what is out of sight, so neither a gap nor a pass
     links: list[str] = field(default_factory=list)  # links to files and folders, which are not followed
     tests_with_calls: list[str] = field(default_factory=list)  # test files whose AI calls were not checked
+    target: Path | None = None  # the path as it was given to the scan, which may be a single file
 
     @property
     def unread(self) -> list[SourceFile]:
@@ -72,7 +73,7 @@ def _set_aside_uncheckable(sources: list[SourceFile], options: FixOptions) -> No
 
 
 def scan(path: Path, options: FixOptions = FixOptions()) -> ScanResult:
-    path = path.resolve()
+    target, path = path, path.resolve()
     if path.is_file():
         root, listing, partial = path.parent, Listing([path]), True
     else:
@@ -90,5 +91,5 @@ def scan(path: Path, options: FixOptions = FixOptions()) -> ScanResult:
         root, sources, findings,
         grade(findings, len(project.calls), unread, len(unchecked), nothing_read=unread == len(sources)),
         len(project.calls), secrets, listing.skipped, project.untraced, unchecked,
-        listing.links, project.tests_with_ai_calls,
+        listing.links, project.tests_with_ai_calls, target,
     )

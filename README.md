@@ -36,6 +36,19 @@ airworthy fix PATH --only tokens --max-tokens 1500
 The report is written to `airworthy-report.html` in the current folder unless you choose another
 place. An existing file is replaced only if it is an earlier Airworthy report.
 
+The report is one page that works offline and can be printed on A4. It starts with a plain answer, the
+score on a scale of the grades, and what to do first. It then shows how 100 points became the score,
+line by line, and asks each of the ten checks as a question, with these results:
+
+- **Pass:** nothing was found in the code that was checked. It is not a guarantee.
+- **Gap:** a safeguard is missing.
+- **Possible:** it may be a gap. A person needs to confirm it, and it costs half the points.
+- **Not checked:** some or all of it is out of sight or could not be read.
+
+Each finding is marked "Easy fix" if `airworthy fix` can propose the change, and "Needs a developer" if
+not. The report shows the `airworthy fix` command with the path as you typed it for the scan, so check
+the path before you share the report.
+
 ## Demo script
 
 The sample app, `examples/messy_app`, is a small support helper for an invented bookshop. Its
@@ -49,7 +62,7 @@ cp -r examples/messy_app demo/messy_app
 
 1. **It works, so what is wrong?** Run it with a fake AI: no network, no key.
    `python examples/run_with_fake_ai.py demo/messy_app`
-2. **Scan it.** Open `demo/before.html` and start with the grade and the biggest risks.
+2. **Scan it.** Open `demo/before.html` and start with the answer, the score and the main reasons.
    `airworthy scan demo/messy_app -o demo/before.html`
 3. **Fix it.** Answer `y` to accept each change, or press Enter to decline.
    `airworthy fix demo/messy_app`
@@ -297,6 +310,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   `node_errors.py` for errors inside their nodes.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
+- `report_text.py` writes the terminal summary, and `report_html.py` the HTML report, with its styles in
+  `report_style.py`.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.
 
 ## Related work
