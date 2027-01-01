@@ -9,6 +9,7 @@ from .analysis import Project
 from .call_rules import FixOptions, check_calls
 from .findings import Finding, Unchecked
 from .grading import Grade, grade
+from .litellm_rules import check_litellm
 from .other_libraries import find_other_libraries
 from .privacy import printable, redact
 from .project_rules import check_project, check_secrets
@@ -50,8 +51,11 @@ def _check(
     partial = partial or any(s.is_folder or s.named_like_test for s in sources if s.error)
     secret_findings, secrets = check_secrets(sources)
     call_findings, unchecked = check_calls(project, options)
+    litellm_findings, unknown = check_litellm(project, options)
+    call_findings += litellm_findings
+    unchecked += unknown
     unchecked += [Unchecked(rule, u.module.rel, u.node.lineno, u.reason) for u in project.unfollowed for rule in u.rules]
-    unchecked += find_other_libraries(sources)
+    unchecked += find_other_libraries(sources, {c.node for c in project.calls if c.kind == "litellm"})
     return project, [*call_findings, *secret_findings, *check_project(project, partial)], secrets, unchecked
 
 

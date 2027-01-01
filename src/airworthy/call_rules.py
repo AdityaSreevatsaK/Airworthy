@@ -25,6 +25,7 @@ from .dictionaries import ABSENT, UNSEEN
 from .findings import Edit, Finding, Unchecked
 from .futures import Futures, Wait
 from .graphs import Graphs
+from .litellm_calls import callbacks_of, catches_litellm, streams_by_place
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
 from .loops import Ends, Loop, is_endless, loop_ends, loop_test
 from .tracing import Recorded, Tracing, names_instrumentor
@@ -64,7 +65,7 @@ def span(module: Module, node: ast.expr) -> tuple[tuple[int, int], tuple[int, in
 def check_calls(project: Project, options: FixOptions) -> tuple[list[Finding], list[Unchecked]]:
     values = Values(project)
     for call in project.calls:
-        call.stream_in_options = _streams_by_options(values, call)
+        call.stream_in_options = _streams_by_options(values, call) or streams_by_place(call)
     timeouts, unknown_timeouts = check_timeouts(project, options, values)
     tokens, unknown_tokens = check_tokens(project, options, values)
     findings = [
@@ -392,7 +393,7 @@ def _changed_timeout(
 def check_timeouts(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
     findings: list[Finding] = []
     unchecked = _hidden_agent_models(project, 1, values)
-    ai_calls = values.passed.calls
+    ai_calls = [call for call in values.passed.calls if call.kind != "litellm"]  # see litellm_rules.py
     users = _calls_by_origin(ai_calls)
     deadlines = Deadlines(values)
     limited = {call: deadlines.covers(call) for call in ai_calls}
@@ -579,7 +580,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
 _TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
 _CATCH_ALL = {"Exception", "BaseException"}
 _BROAD_SDK = {"APIError", "OpenAIError", "GroqError", "AnthropicError"}
-_SDK_ROOTS = {"openai", "groq", "anthropic", "httpx", "httpx2", "langchain_core", "tenacity"}
+_SDK_ROOTS = {"openai", "groq", "anthropic", "litellm", "httpx", "httpx2", "langchain_core", "tenacity"}
 
 
 class Handling:
@@ -666,7 +667,7 @@ def _caught(module: Module, types: list[ast.expr | None]) -> int:
         if kind is None or (isinstance(kind, ast.Name) and kind.id in _CATCH_ALL):
             result = Handling.YES
         elif dotted and dotted.split(".")[0] in _SDK_ROOTS:
-            broad = dotted.rpartition(".")[2] in _BROAD_SDK
+            broad = dotted.rpartition(".")[2] in _BROAD_SDK and catches_litellm(module, dotted)
             result = min(result, Handling.YES if broad else Handling.PARTLY)
         elif not (isinstance(kind, ast.Name) and _is_builtin_error(kind.id)):
             result = min(result, Handling.UNKNOWN)
@@ -1092,6 +1093,10 @@ def check_failures(project: Project, values: Values) -> list[Finding]:
         "Catch the library's base error (openai.APIError, groq.APIError, anthropic.APIError), or the errors "
         "your LangChain model raises, and return a safe fallback."
     )
+    litellm_fix = (
+        "Catch openai.APIError, which litellm's errors are based on, and return a safe fallback. litellm.APIError "
+        "does not include rate limits or timeouts."
+    )
     messages = {
         Handling.PARTLY: "Only some failures of this AI call are caught; others would reach the user.",
         Handling.SWALLOWED: "Failures of this AI call are caught but silently ignored, so nobody will know.",
@@ -1135,7 +1140,10 @@ def check_failures(project: Project, values: Values) -> list[Finding]:
         possible = result in (Handling.PARTLY, Handling.UNKNOWN) or call.target.api == "graph" or doubted
         severity = "medium" if result == Handling.SWALLOWED else "high"
         findings.append(
-            Finding(2, severity, call.module.rel, call.node.lineno, message, fix, possible)
+            Finding(
+                2, severity, call.module.rel, call.node.lineno, message,
+                litellm_fix if call.kind == "litellm" else fix, possible,
+            )
         )
     return findings
 
@@ -1475,7 +1483,9 @@ def _logging_blocker(call: AICall) -> str:
 
 
 def _callbacks(values: Values, call: AICall) -> State:
-    """Whether LangChain callbacks are given to a call, in any of the ways it accepts them."""
+    """Whether LangChain or litellm callbacks are given to a call, in any of the ways it accepts them."""
+    if call.kind == "litellm":
+        return callbacks_of(values, call)
     if call.target.api == "sdk":
         return State.MISSING
     given: list[tuple[Module, ast.expr | None]] = []

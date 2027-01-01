@@ -3,10 +3,11 @@
 Last updated 1 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 768 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 807 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
 baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
-pass.
+pass. One scan case was written when litellm was not supported. Its expectations for that call were
+updated.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
 the project's own tests afterwards.
@@ -52,9 +53,18 @@ AI calls:
 
 - The OpenAI interface from before version 1, such as `openai.ChatCompletion.create`, is not
   checked. Each call is listed as "could not be checked", even if its settings are written in place.
-- Calls through unsupported libraries are listed as "could not be checked" only for `litellm`,
-  `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock through
-  `boto3`. Other libraries are not mentioned.
+- Calls through unsupported libraries are listed as "could not be checked" only for `google-genai`,
+  `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock through `boto3`. Other
+  libraries are not mentioned. Nor is one that is loaded with `importlib.import_module`, which goes
+  for litellm too.
+- litellm: only `completion` and `acompletion` are checked, and only if they are called by their
+  imported names. A call through a variable, an attribute or a parameter, as in
+  `self.llm = litellm`, is listed as "could not be checked". So is every call if the app puts its own
+  function in place of litellm's.
+- litellm: three versions were read, 1.60.0, 1.111.1 and 1.116.0. Where they differ, the setting is
+  listed as "could not be checked": a time limit set with `litellm.request_timeout` or
+  `REQUEST_TIMEOUT`, and `stream_timeout`. Settings in the environment or in a proxy are not seen.
+- litellm: `timeout=0` counts as a limit, but version 1.60.0 uses 10 minutes instead.
 - In a file that imports `anthropic`, `client.messages.create(**options)` on a client that cannot be
   traced is taken for an AI call, even if it sends a text message through a library such as Twilio.
 - A file that names an OpenAI or Groq client only as a type, and passes the object on to another
@@ -214,6 +224,7 @@ Rules:
   - those of an app that leaves the setup to Langfuse, Logfire, Traceloop, `register(auto_instrument=True)`
     or the `opentelemetry-instrument` command
   - a LangChain model's, if only its provider's SDK is instrumented
+  - litellm's, if the `openai` package is instrumented, or through an instrumentor of litellm
   - all of them, if the app calls `shutdown()` on its tracing anywhere, even at its very end.
 
   A call is wrongly taken to be recorded if the instrumentor refuses the installed version of the
