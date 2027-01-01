@@ -127,6 +127,16 @@ def test_no_edit_is_offered_where_a_change_to_chat_anthropic_may_replace_it(chec
     assert [(f.edit, f.possible) for f in made] == [(None, True)]
 
 
+def test_a_limit_taken_away_is_listed_even_if_no_call_is_in_sight(check):
+    result = check(LIMITED + LATER.format(None) + "run(llm)\n")
+    assert [(f.line, f.possible, f.edit) for f in result.findings if f.rule_id == 1] == [(3, True, None)]
+
+
+def test_a_file_imported_before_a_change_may_use_the_model_first(check):
+    result = check(CHAT + "import other\n" + LATER.format(45) + INVOKE, other="from app import llm\n" + INVOKE)
+    assert any(u.rule_id == 1 for u in result.unchecked)
+
+
 def test_a_later_timeout_has_no_effect_on_chat_openai(check):
     make = "from langchain_openai import ChatOpenAI\nllm = ChatOpenAI(max_tokens=5)\nllm.request_timeout = 45\n"
     assert [f.line for f in check(make + LATER.format(45) + INVOKE).findings if f.rule_id == 1] == [2]
@@ -166,6 +176,8 @@ def ask(client, q):
     ("def go(client: Anthropic): run(keep(client))", True),
     ("class A:\n    def __init__(self, c: Anthropic): self.c = c\n    def go(self): run(self.c)", True),
     ("class A:\n    client: Anthropic\n    def go(self): run(self.client)", True),
+    ("class A:\n    def start(self, c): pass\ndef go(client: Anthropic, x): x.start(client)", True),
+    ("class A:\n    def start(self, c): pass\ndef go(client: Anthropic): A().start(client)", False),
     ("def go(client: Anthropic, q): return ask(client, q)", False),
     ("def go(client: Anthropic): return keep(client)", False),
     ("class A:\n    def __init__(self, c: Anthropic): self.c = c", False),

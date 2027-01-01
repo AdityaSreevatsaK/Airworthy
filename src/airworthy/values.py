@@ -692,15 +692,35 @@ class Values:
         while each in module.parents:
             parent = module.parents[each]
             if isinstance(each, ast.stmt):
-                block = next(b for _, b in ast.iter_fields(parent) if isinstance(b, list) and each in b)
+                block = _block_of(parent, each)
                 if _inside(module, node, block):
                     # An error part of the way through a `try` can skip the rest of it.
                     skippable = isinstance(parent, ast.Try) and block is parent.body
                     return not skippable or reached is not None and _inside(module, reached, block)
-                if not isinstance(parent, (ast.With, ast.AsyncWith)):
+                if not isinstance(parent, (ast.With, ast.AsyncWith)) and block is not getattr(parent, "finalbody", None):
                     return False
             each = parent
         return False
+
+    def _depends_on(self, module: Module, change: Change) -> tuple[ast.AST, list[ast.stmt]]:
+        """The code around a change that decides whether it runs, and the block of it that the change is in.
+
+        A `with` or `finally` block always runs, so the code around that is given instead.
+        """
+        statement = next(a for a in module.ancestors(change.node) if isinstance(a, ast.stmt))
+        around = module.parents[statement]
+        if change.around is not around:  # part of a larger expression
+            return change.around, []
+        while isinstance(around, (ast.With, ast.AsyncWith)) or statement in getattr(around, "finalbody", ()):
+            statement, around = around, module.parents[around]
+        return around, _block_of(around, statement)
+
+    def _imports_between(self, module: Module, start: ast.expr, end: ast.expr) -> bool:
+        return any(
+            isinstance(node, (ast.Import, ast.ImportFrom)) and self._runs_project_code(module, node)
+            and module.function(node) is module.function(end) and _after(node, start) and not _after(node, end)
+            for node in module.nodes
+        )
 
     def _in_next_turn(
         self, places: list[Assigned], module: Module, change: Change, target: Target, call: AICall,
@@ -750,7 +770,7 @@ class Values:
                 return False
         # Project code that runs between the two may be what uses it.
         return not elsewhere or not any(
-            self._names_project_code(node) and module.function(node) is function
+            self._runs_project_code(module, node) and module.function(node) is function
             and _after(node, target.origin) and not _after(node, change.holder)
             and target.origin not in module.ancestors(node)
             for node in module.nodes
@@ -778,7 +798,11 @@ class Values:
                 return True
         return False
 
-    def _names_project_code(self, node: ast.AST) -> bool:
+    def _runs_project_code(self, module: Module, node: ast.AST) -> bool:
+        """Whether a name or an import may run code of the project."""
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.asname or (a.name if isinstance(node, ast.ImportFrom) else a.name.split(".")[0]) for a in node.names]
+            return any(self.project._starts_here(o) for name in names for o in module.import_options.get(name, ()))
         if not isinstance(node, (ast.Name, ast.Attribute)):
             return False
         name = node.attr if isinstance(node, ast.Attribute) else node.id
@@ -807,8 +831,11 @@ class Values:
 
     # -- settings changed after a client is made ------------------------------------
 
-    def changed(self, target: Target, name: str) -> list[Assigned]:
-        """Changes such as `client.timeout = 20` that reach, or may reach, a setting of a client or model."""
+    def changed(self, target: Target, name: str, copied_by: ast.Call | None = None) -> list[Assigned]:
+        """Changes such as `client.timeout = 20` that reach, or may reach, a setting of a client or model.
+
+        With `copied_by`, a call of with_options, only those made to the copy that it returns.
+        """
         if self._changes is None:
             self._changes = {}
             for module in self.project.app_modules:
@@ -821,13 +848,21 @@ class Values:
                                 self._changes.setdefault(origin, []).append((owner.layers, (module, change)))
         found = self._changes.get(target.origin, []) if target.origin is not None else []
         # A copy made by with_options has its own settings, so a change to it does not reach the original.
-        return [p for layers, p in found if p[1].name in (name, None) and target.layers[:len(layers)] == layers]
+        return [
+            p for layers, p in found if p[1].name in (name, None) and target.layers[:len(layers)] == layers
+            and (copied_by is None or copied_by in layers)
+        ]
 
     @staticmethod
     def setting_change(module: Module, node: ast.AST) -> Change | None:
         """The change to a setting that a node makes, or may make if its name is worked out as the code runs."""
         change = _change(module, node)
         return change if change is not None and (change.name is None or change.name in _CHANGEABLE) else None
+
+    @staticmethod
+    def any_change(module: Module, node: ast.AST) -> Change | None:
+        """The same for any attribute of any object, such as `service.client = x`."""
+        return _change(module, node)
 
     def later_option(
         self, target: Target, name: str, call: AICall | None = None, made: Option = MISSING,
@@ -866,13 +901,16 @@ class Values:
     def _runs_before(self, module: Module, change: Change, target: Target, call: AICall | None) -> bool | None:
         """Whether a change is in force when a call is made. None if the code cannot settle it."""
         # Its position is that of what is changed: in `setattr(OpenAI(), ...)`, the client is not made later.
-        assigned, statement = change.holder, change.around
+        assigned, (statement, block) = change.holder, self._depends_on(module, change)
         function = module.function(assigned)
         if call is not None and module is call.module and function is module.function(call.node) and _after(assigned, call.node):
             return False
         if target.origin in module.parents and function is module.function(target.origin):
             if _after(target.origin, assigned):
                 return False  # set on whatever the name stood for before
+            if call is not None and call.module is not module and function is None:
+                if self._imports_between(module, target.origin, assigned):
+                    return None  # the call may run when that file is imported
             if statement in module.ancestors(target.origin):
                 return True  # set each time the client is made
         if call is None:
@@ -882,7 +920,7 @@ class Values:
         if function is not None and function is not module.function(call.node):
             if not self.project.callers.get(function.name):
                 return None
-        if isinstance(statement, (*FUNCTIONS, ast.Module, ast.With)) or statement in module.ancestors(call.node):
+        if isinstance(statement, (*FUNCTIONS, ast.Module)) or _inside(module, call.node, block):
             return True
         return None
 
@@ -954,6 +992,10 @@ def _field_default(value: ast.AST) -> ast.AST | None:
         return value
     default = keyword(value, "default") or (value.args[0] if value.args else None)
     return None if isinstance(default, ast.Constant) and default.value is ... else default
+
+
+def _block_of(parent: ast.AST, statement: ast.stmt) -> list[ast.stmt]:
+    return next(block for _, block in ast.iter_fields(parent) if isinstance(block, list) and statement in block)
 
 
 def _inside(module: Module, node: ast.AST, block: list[ast.stmt]) -> bool:

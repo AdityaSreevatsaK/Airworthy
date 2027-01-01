@@ -29,7 +29,7 @@ from .litellm_calls import callbacks_of, catches_litellm, streams_by_place
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
 from .loops import Ends, Loop, is_endless, loop_ends, loop_test
 from .tracing import Recorded, Tracing, names_instrumentor
-from .values import MISSING, Calls, Option, Values
+from .values import MISSING, Calls, Change, Option, Values
 
 TIMEOUT = ("timeout", "request_timeout")
 CHAT_ANTHROPIC_TIMEOUT = (*TIMEOUT, CHAT_ANTHROPIC_SETTING)
@@ -390,6 +390,27 @@ def _changed_timeout(
     return replace(later, literal=False), assigned, reason
 
 
+def _may_be_replaced(values: Values, target: Target, copied_by: ast.expr) -> bool:
+    """Whether the timeout of a copy made by with_options(timeout=None) may be given a limit later."""
+    name = _timeout_setting(target)
+    later = {state for *_, state in values.passed.changes(target, name, copied_by)}
+    later |= {values.changed_to(module, change).state for module, change in values.changed(target, name, copied_by)}
+    return bool(later - {State.NONE})
+
+
+def _taken_away(values: Values, target: Target) -> tuple[Option, ast.expr | None, str]:
+    """What later changes say about the timeout of a client that no visible call uses, as in _changed_timeout."""
+    name = _timeout_setting(target)
+    if not name or _is_chat_anthropic(target) and _constructor_timeout(values, target)[1] == _VIA_CLIENT:
+        return MISSING, None, ""
+    later, assigned, _ = values.later_option(target, name, made=Option(State.NONE))
+    if values.set_by_unknown_name(target, name):
+        reason = _SET_BY_NAME
+    else:
+        reason = _SET_LATER if name == "timeout" else _MODEL_LATER
+    return replace(later, literal=False), assigned, reason
+
+
 def check_timeouts(project: Project, options: FixOptions, values: Values) -> tuple[list[Finding], list[Unchecked]]:
     findings: list[Finding] = []
     unchecked = _hidden_agent_models(project, 1, values)
@@ -418,6 +439,17 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             f"Set an explicit limit, for example timeout={seconds}.",
             possible or none is not None and not none.certain, edit, why_manual,
         ))
+
+    def may_lose(call: AICall, target: Target, changes: list[tuple[Module, Change, State]], reason: str) -> None:
+        """List changes that may take a limit away. Whether that is before or after the call is not followed."""
+        for module, change, state in changes:
+            if state is State.NONE and change.node not in judged:
+                judged.add(change.node)
+                add(module, change.node, target, Option(State.NONE, certain=False, literal=False), True)
+            elif state is State.UNKNOWN:
+                unchecked.append(Unchecked(
+                    1, call.module.rel, call.node.lineno, _SET_BY_NAME if change.name is None else reason,
+                ))
 
     through = _calls_through(project, users)
     doubted = {(call.target.origin, call) for call in values.passed.unsure}
@@ -482,6 +514,13 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 (target, c) for c, state in in_agents.items()
                 if c not in covered and state in (State.SET, State.MISSING)
             ]
+        if option.state is State.SET and not calls:  # used somewhere out of sight, if at all
+            later, assigned, reason = _taken_away(values, target)
+            if later.state is State.NONE and assigned is not None and assigned not in judged:
+                judged.add(assigned)
+                add(values.home(target.module, assigned), assigned, target, later, True)
+            elif later.state is State.UNKNOWN:
+                unchecked.append(Unchecked(1, target.module.rel, target.origin.lineno, reason))
         if option.state is State.SET:
             # The limit it is made with does not count where setattr or a later change may have replaced it.
             unchecked += [
@@ -543,16 +582,23 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
         if option.state is State.NONE and layer is not None:
             if layer not in judged:
                 home = values.home(call.module, layer)
-                add(home, layer, call.target, option, False, manual if layer is call.node else "")
+                manual = manual if layer is call.node else ""
+                replaced = _may_be_replaced(values, call.target, layer)
+                add(home, layer, call.target, option, replaced, manual or (_SET_ELSEWHERE if replaced else ""))
             judged.add(layer)
         elif option.state is State.SET or call.target.origin is not None:
             continue  # visible here, or already judged at the constructor
         elif option.state is State.MISSING and call.target.certain:  # the module-level `openai` client
             sometimes = not option.certain
             option, _, _ = values.module_option(call, "timeout")
+            changes = values.passed.module_changes("timeout")
             if option.state is State.UNKNOWN:
                 unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, _MODULE_TIMEOUT))
-            elif option.state is not State.SET:
+            elif option.state is State.SET:
+                may_lose(call, call.target, changes, _MODULE_TIMEOUT)
+            else:
+                if any(state is not State.NONE for *_, state in changes):
+                    sometimes, manual = True, manual or _SET_ELSEWHERE
                 none = replace(option, literal=False) if option.state is State.NONE else None
                 doubted = Also.ANOTHER in call.target.also
                 manual = manual or (_ANOTHER if doubted else "")
@@ -562,16 +608,9 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             reason = reasons[call] if call.target.certain or limited[call] is None else _why_untraced(call.target)
             unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, reason))
 
-    # Whether a function that is given the client takes the limit away before or after the call is not followed.
     for target, call in exposed:
-        for module, change, state in values.passed.changes(target, _timeout_setting(target)):
-            if state is State.NONE and change.node not in judged:
-                judged.add(change.node)
-                add(module, change.node, target, Option(State.NONE, certain=False, literal=False), True)
-            elif state is State.UNKNOWN:
-                reason = _MODEL_LATER if _is_chat_anthropic(target) else _SET_LATER
-                reason = _SET_BY_NAME if change.name is None else reason
-                unchecked.append(Unchecked(1, call.module.rel, call.node.lineno, reason))
+        reason = _MODEL_LATER if _is_chat_anthropic(target) else _SET_LATER
+        may_lose(call, target, values.passed.changes(target, _timeout_setting(target)), reason)
     return findings, unchecked
 
 
