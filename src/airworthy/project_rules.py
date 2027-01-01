@@ -516,7 +516,7 @@ def _prompts(module: Module) -> list[ast.AST]:
 
 
 def _imports_ai(module: Module) -> bool:
-    return any(v.split(".")[0].startswith(("openai", "groq", "anthropic", "langchain", "langgraph"))
+    return any(v.split(".")[0].startswith(("openai", "groq", "anthropic", "litellm", "langchain", "langgraph"))
                for v in module.imports.values())
 
 
@@ -639,6 +639,9 @@ def check_model_names(project: Project) -> list[Finding]:
             given.append(call.args[0])
         for expr in given:
             names |= {_model_name(value) for value in _written_values(project, module, expr)}
+    for ai_call in project.calls:
+        if ai_call.kind == "litellm" and ai_call.args:  # completion("gpt-4o", messages)
+            names |= {_model_name(value) for value in _written_values(project, ai_call.module, ai_call.args[0])}
     places: dict[str, dict[str, int]] = defaultdict(dict)
     for module in project.app_modules:
         for node in module.nodes:
