@@ -311,7 +311,8 @@ def _await_step(values: Values, place: Place, optional: bool = False) -> Step:
                 return _NOWHERE
             if not (isinstance(outer, ast.Call) and outer.func is parent):
                 return _OUT_OF_SIGHT
-            if parent.attr == "result":
+            if parent.attr == "result":  # only the future of run_coroutine_threadsafe takes a time limit
+                limited = limited or sets_limit(values, module, outer, position=0)
                 return here(outer, how)
             if parent.attr not in _HOLDING_METHODS:
                 return _OUT_OF_SIGHT

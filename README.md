@@ -84,7 +84,10 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
 [docs/library-defaults.md](docs/library-defaults.md).
 
 - **Rule 1:** a limit set around an async call, such as `asyncio.wait_for` or `asyncio.timeout`,
-  counts as a timeout.
+  counts as a timeout. So does `future.result(timeout=...)` for a call given to an executor, but only if
+  the code that waits is then free to go on. Leaving a `with ThreadPoolExecutor()` block, or calling
+  `shutdown()`, waits for the AI call anyway, so the finding stays. If this is not plain, the finding is
+  "possible".
 - **Rule 2:** catching an error, logging it and raising it again counts as handled, unless every
   caller can be seen and none of them catches it. Raising it again without logging it does not
   count. For streamed answers, the place where the stream is read is checked too, because errors can
@@ -95,6 +98,15 @@ settings class. Severities for rules 1 and 8 follow each library's real defaults
   finding of this rule is "possible" if there is a log line anywhere in the same file, if the app
   imports a tracing library such as Langfuse or OpenTelemetry, if the call's LangChain callbacks
   cannot be followed, if its SDK client cannot be traced, or if it runs a LangGraph graph.
+- **Rule 4, tracing for the whole app:** the OpenInference and OpenTelemetry instrumentors for OpenAI,
+  Groq, Anthropic and LangChain, as in `OpenAIInstrumentor().instrument()`, count as logging for the
+  calls they record. For that, all of these have to be plain from the code. Otherwise the finding is
+  "possible":
+  - a tracer provider with an exporter is set up, with Phoenix's `register()` or with OpenTelemetry's
+    `TracerProvider` and `add_span_processor`. Without one, nothing is recorded
+  - both steps run before the AI call, each time and in every script that can reach the call. They may
+    be in a function, if it is plainly called
+  - nothing switches tracing off, such as `uninstrument()`, `suppress_tracing` or a sampler.
 - **Rule 5:** only complete, random-looking keys in known formats are confirmed, and only outside test
   files. Everything else is "possible", including a complete key in a test. Placeholders, such as
   `api_key="ollama"` for a local server, are not reported.
@@ -261,8 +273,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - `other_libraries.py` finds AI calls made through libraries that are not supported.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
   settings, `passed.py` for clients passed as parameters, `reach.py` for the clients that a changed
-  setting may belong to, `deadlines.py` for limits set around a call, `loops.py` for hand-written
-  agent loops and `graphs.py` for LangGraph graphs.
+  setting may belong to, `deadlines.py` and `futures.py` for limits set around a call, `tracing.py` for
+  tracing of the whole app, `loops.py` for hand-written agent loops and `graphs.py` for LangGraph graphs.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.
