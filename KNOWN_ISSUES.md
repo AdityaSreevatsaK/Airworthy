@@ -3,11 +3,11 @@
 Last updated 1 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 779 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 807 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
-baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 25 of 26 scan cases
-pass. The other scan case was written when litellm was not supported, and expects its call to be
-listed as "could not be checked".
+baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
+pass. One scan case was written when litellm was not supported. Its expectations for that call were
+updated.
 
 Before you run `airworthy fix` on a real project, commit or back it up. Review each change, and run
 the project's own tests afterwards.
@@ -179,9 +179,14 @@ Options passed as `**` arguments:
 
 Rules:
 
-- **Timeouts (1):** `future.result(timeout=...)` is not recognised as a limit, so a missing timeout
-  is still reported. `ChatAnthropic(timeout=0)` counts as a limit, but the library ignores it and
-  waits up to 10 minutes. A limit on the `http_client` given to `ChatAnthropic` is credited to its
+- **Timeouts (1):** `future.result(timeout=...)` frees the code that waits, but the thread goes on until
+  the AI call ends. It is credited all the same, so these are not reported: threads that pile up until
+  the executor has none left, and a script that cannot end until the call does. The finding stays
+  "possible" if futures are kept in a list, returned or passed on, if the executor comes from a
+  parameter or another package, or is given to other code or another name, or if `result` is asked
+  again in a loop. A method handed over directly, as in
+  `pool.submit(client.chat.completions.create, ...)`, is still "could not be checked".
+  `ChatAnthropic(timeout=0)` counts as a limit, but the library ignores it and waits up to 10 minutes. A limit on the `http_client` given to `ChatAnthropic` is credited to its
   async calls too, which do not use it.
 - **Error handling (2):** tasks kept on `self`, or unpacked into several names, are marked
   "possible" even if their errors are handled. Context managers from other packages are assumed not
@@ -211,9 +216,21 @@ Rules:
   class takes from another, as in `go = Mailer.go`.
 - **Logging (4):** any LangChain callback counts as logging, even one that only prints.
   `logger.warn(...)` does not count. Logging inside the nodes of a LangGraph graph is not credited
-  to `graph.invoke(...)`, so that call is still reported. Tracing that is switched on once for a
-  whole app, as with the OpenInference and OpenTelemetry instrumentors for LangChain, OpenAI, Groq
-  and Anthropic, is not recognised. The calls it records are still reported.
+  to `graph.invoke(...)`, so that call is still reported. Tracing that is switched on once for a whole
+  app is credited only in the plain cases described in the README. These calls are recorded, but stay
+  "possible":
+  - those of an app whose tracing is set up in a `try`, a loop, a method, a decorated function or a web
+    framework's startup function, or with a processor or exporter of its own
+  - those of an app that leaves the setup to Langfuse, Logfire, Traceloop, `register(auto_instrument=True)`
+    or the `opentelemetry-instrument` command
+  - a LangChain model's, if only its provider's SDK is instrumented
+  - litellm's, if the `openai` package is instrumented, or through an instrumentor of litellm
+  - all of them, if the app calls `shutdown()` on its tracing anywhere, even at its very end.
+
+  A call is wrongly taken to be recorded if the instrumentor refuses the installed version of the
+  library (it only logs an error), if an environment variable switches tracing off or samples it, if
+  nothing receives what is exported, or if something outside the Python files starts the app in
+  another way, such as a console script in `pyproject.toml` that skips `if __name__ == "__main__"`.
 - **Secrets (5):**
   - A key in a plain name such as `KEY` is missed if the name is assigned twice or the key is read
     from a dictionary, unless it has a known format.

@@ -92,3 +92,23 @@ def test_litellms_own_base_error_is_not_a_full_catch(check, error, caught):
 def test_callbacks_count_as_logging_only_where_plainly_set(check, setup, expected):
     result = check(f"import litellm\nfrom mine import log\n{setup}\ndef ask(q): return {CALL}\n")
     assert [sure for _, sure, _ in found(result, 4)] == expected
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("return pool.submit(ask, q).result(timeout=5)", []),
+    ("with ThreadPoolExecutor() as own: return own.submit(ask, q).result(timeout=5)", ["sure"]),
+])
+def test_a_limit_on_the_wait_for_a_future_counts(check, answer, expected):
+    result = check(
+        "from concurrent.futures import ThreadPoolExecutor\nimport litellm\npool = ThreadPoolExecutor()\n"
+        f"def ask(q): return litellm.completion(model='gpt-4o', messages=q)\ndef answer(q):\n    {answer}\n"
+    )
+    assert [sure for _, sure, _ in found(result, 1)] == expected
+
+
+def test_tracing_of_the_openai_package_may_record_litellm(check):
+    result = check(
+        "import litellm\nfrom openinference.instrumentation.openai import OpenAIInstrumentor\n"
+        f"from phoenix.otel import register as on\non()\nOpenAIInstrumentor().instrument()\ndef ask(q): return {CALL}\nask(1)\n"
+    )
+    assert [sure for _, sure, _ in found(result, 4)] == ["possible"]

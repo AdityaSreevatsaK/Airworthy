@@ -96,6 +96,22 @@ For `litellm.completion` and `litellm.acompletion`:
 - `success_callback` is accepted on the call in all three versions, `callbacks` only in the newer
   ones.
 
+### Waiting for a future
+
+Read in Python 3.12's `concurrent.futures`:
+
+- `Future.result(timeout=20)` raises `TimeoutError` in the code that waits. It does not stop the thread,
+  which goes on until the AI call ends. `cancel()` has no effect on work that has started.
+- `Executor.__exit__` calls `shutdown(wait=True)`, which joins the threads. So after a time-out inside
+  `with ThreadPoolExecutor() as pool:`, the error leaves the block only when the AI call has ended.
+  `shutdown(wait=False)` does not wait.
+- Python joins the threads of every executor when it exits, so a script cannot end before the call does.
+
+So rule 1 credits the limit only if the executor is made outside a `with` block and is not shut down
+with a wait in the same function. This is the same credit that `asyncio.wait_for` gets around
+`asyncio.to_thread`, which also leaves its thread running. `asyncio.run_coroutine_threadsafe(...)` returns
+the same kind of future but has no executor, so its `result(timeout=...)` counts.
+
 ## Output token limits
 
 No limit is set by default in the OpenAI and Groq clients, apart from the two noted below the table.
@@ -153,6 +169,46 @@ From anthropic 2.25.0, these are followed: `messages.create`, `parse` and `strea
 `models.list` generate nothing, so they are not counted as AI calls. This version has no
 `completions.create`. A call to it, to `beta.messages.thread`, or to managed agent sessions,
 deployments and dreams is listed as "could not be checked".
+
+## Tracing for the whole app
+
+Read on 1 January 2027 in the source of the published packages, which were not installed or run. Rule 4
+credits an instrumentor only with the calls in this table.
+
+| Package and version | Class | Records |
+|---|---|---|
+| `openinference-instrumentation-openai` 0.1.81 | `openinference.instrumentation.openai.OpenAIInstrumentor` | every request of `OpenAI`, `AsyncOpenAI` and the Azure clients (it replaces `request`) |
+| `openinference-instrumentation-groq` 0.1.47 | `openinference.instrumentation.groq.GroqInstrumentor` | `chat.completions.create` |
+| `openinference-instrumentation-anthropic` 3.4.3 | `openinference.instrumentation.anthropic.AnthropicInstrumentor` | `messages` and `beta.messages`: `create`, `parse`, `stream` |
+| `openinference-instrumentation-langchain` 0.1.94 | `openinference.instrumentation.langchain.LangChainInstrumentor` | everything that runs with LangChain callbacks |
+| `opentelemetry-instrumentation-openai` 0.64.2 | `opentelemetry.instrumentation.openai.OpenAIInstrumentor` | `create` and `parse` of chat completions and responses, `completions.create`, `embeddings.create` |
+| `opentelemetry-instrumentation-openai-v2` 2.4b0 | `opentelemetry.instrumentation.openai_v2.OpenAIInstrumentor` | `chat.completions.create`, `embeddings.create` |
+| `opentelemetry-instrumentation-groq` 0.64.2 | `opentelemetry.instrumentation.groq.GroqInstrumentor` | `chat.completions.create` |
+| `opentelemetry-instrumentation-anthropic` 0.64.2 | `opentelemetry.instrumentation.anthropic.AnthropicInstrumentor` | `messages` and `beta.messages`: `create`, `stream` |
+| `opentelemetry-instrumentation-langchain` 0.64.2 | `opentelemetry.instrumentation.langchain.LangchainInstrumentor` | everything that runs with LangChain callbacks |
+
+- The two LangChain classes differ in one letter: `LangChain` in OpenInference, `Langchain` in
+  OpenTelemetry.
+- All of them replace methods on the library's classes, so clients made earlier are covered too. What
+  counts is that `instrument()` runs before the call. The OpenAI ones do not touch the `groq` package, and
+  the LangChain ones do not record calls made directly on an SDK client. LangChain's embeddings have no
+  callbacks, so they are not recorded either.
+- A LangChain model uses its provider's SDK, so an SDK instrumentor may record its calls. This was not
+  followed through, so rule 4 marks such a call "possible".
+- litellm sends the requests for OpenAI and some other providers through the `openai` package, but not
+  for all, and it does not use the `groq` or `anthropic` packages. So with an OpenAI instrumentor, rule 4
+  marks a litellm call "possible". Instrumentors of litellm itself were not read, so they give the same.
+- `instrument()` alone keeps nothing. Until a tracer provider is set, `opentelemetry-api` 1.46.2 hands
+  out a tracer whose spans do nothing, and `TracerProvider` of `opentelemetry-sdk` 1.46.2 starts with no
+  span processor, so its spans go nowhere. That is why rule 4 also looks for an exporter.
+  `phoenix.otel.register()` (`arize-phoenix-otel` 0.17.5) always adds one, and sets the provider for the
+  whole app unless `set_global_tracer_provider=False`. A processor added to that provider later takes the
+  place of its own, so the calls are then credited only if the new one plainly exports.
+- Only the first `set_tracer_provider` counts, and a second `instrument()` does nothing.
+- `uninstrument()`, `suppress_tracing`, `suppress_instrumentation`, a sampler and the variables
+  `OTEL_SDK_DISABLED` and `OTEL_TRACES_SAMPLER` can all leave calls out.
+- If the installed version of a library does not suit the instrumentor, `instrument()` logs an error and
+  does nothing.
 
 ## Agent step limits
 

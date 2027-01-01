@@ -23,10 +23,12 @@ from .analysis import (
 from .deadlines import Deadlines
 from .dictionaries import ABSENT, UNSEEN
 from .findings import Edit, Finding, Unchecked
+from .futures import Futures, Wait
 from .graphs import Graphs
 from .litellm_calls import callbacks_of, catches_litellm, streams_by_place
 from .later import ASYNC_METHODS, How, Place, Step, When, follow, in_thread, start, when_called
 from .loops import Ends, Loop, is_endless, loop_ends, loop_test
+from .tracing import Recorded, Tracing, names_instrumentor
 from .values import MISSING, Calls, Option, Values
 
 TIMEOUT = ("timeout", "request_timeout")
@@ -395,7 +397,10 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
     users = _calls_by_origin(ai_calls)
     deadlines = Deadlines(values)
     limited = {call: deadlines.covers(call) for call in ai_calls}
-    covered = {call for call, answer in limited.items() if answer}
+    futures = Futures(values)
+    waits = {call: futures.wait(call) for call in ai_calls if limited[call] is False}
+    covered = {call for call in ai_calls if limited[call] or waits.get(call) is Wait.LIMITED}
+    perhaps = {call for call, wait in waits.items() if wait is Wait.PERHAPS}  # so a missing limit is "possible"
 
     def add(module: Module, node: ast.expr, target: Target, none: Option | None, possible: bool,
             why_manual="", calls: tuple[AICall, ...] = ()) -> None:
@@ -447,6 +452,8 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             later, assigned, reason = changed_later(call.target, call)
             if later.state is not State.MISSING:
                 given[call], reasons[call] = (later, assigned), reason
+        if call in perhaps:
+            given[call] = replace(given[call][0], certain=False), given[call][1]
 
     exposed: list[tuple[Target, AICall]] = []  # calls that have a limit only as long as their client keeps it
     judged: set[ast.expr] = set()  # one with_options(timeout=None) can apply to many calls
@@ -465,7 +472,7 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
                 if later.state is State.NONE and assigned is not None and assigned not in judged:
                     judged.add(assigned)
                     home = values.home(target.module, assigned)
-                    add(home, assigned, target, later, (target.origin, call) in doubted)
+                    add(home, assigned, target, later, (target.origin, call) in doubted or call in perhaps)
         calls = {c: given[c][0].state for c in direct}
         calls |= in_agents
         limits_all = bool(calls) and State.MISSING not in calls.values() and target.origin not in run_elsewhere
@@ -523,7 +530,8 @@ def check_timeouts(project: Project, options: FixOptions, values: Values) -> tup
             assert agent.origin is not None and agent.module is not None
             runs = users[agent.origin]
             if not (runs and covered.issuperset(runs)):
-                add(agent.module, agent.origin, replace(agent, api="langchain"), None, False, _NAMED_MODEL)
+                possible = bool(runs) and (covered | perhaps).issuperset(runs)
+                add(agent.module, agent.origin, replace(agent, api="langchain"), None, possible, _NAMED_MODEL)
 
     for call in ai_calls:
         if call.target.api not in ("sdk", "langchain"):
@@ -1533,8 +1541,10 @@ def _config_entries(module: Module, config: ast.AST) -> Iterator[tuple[Module, a
 def check_logging(project: Project, values: Values) -> list[Finding]:
     findings = []
     traced = any(
-        v.split(".")[0] in _TRACING for m in project.app_modules for v in m.imports.values()
+        v.split(".")[0] in _TRACING or v.startswith("openinference") and not names_instrumentor(v)
+        for m in project.app_modules for v in m.imports.values()
     )
+    tracing = Tracing(values)
     module_logs: dict[Module, dict[ast.AST | None, list[ast.AST]]] = {}
     logged: dict[tuple[Module, ast.AST | None], tuple[bool, bool]] = {}
     for call in project.calls:
@@ -1550,11 +1560,16 @@ def check_logging(project: Project, values: Values) -> list[Finding]:
         callbacks = _callbacks(values, call) if not on_success else State.MISSING
         if on_success or callbacks is State.SET:
             continue
+        recorded = tracing.of(call)
+        if recorded is Recorded.YES:
+            continue
         elsewhere = bool(module_logs[module])
         if on_failure:
             message = "Failures of this AI call are logged, but successful calls leave no record."
         else:
             message = "No logging was found in the code that makes this AI call."
+        if recorded is Recorded.PERHAPS:
+            message += " The app's tracing may record it, but the code does not plainly show that."
         manual = _logging_blocker(call)
         edit = None
         if not manual:
@@ -1565,7 +1580,8 @@ def check_logging(project: Project, values: Values) -> list[Finding]:
             4, "medium", module.rel, call.node.lineno, message,
             "Record model, time taken, tokens and error type for each call, without prompt or answer text.",
             bool(
-                elsewhere or traced or callbacks is State.UNKNOWN or call.target.api == "graph"
+                elsewhere or traced or recorded is Recorded.PERHAPS or callbacks is State.UNKNOWN
+                or call.target.api == "graph"
                 or call.target.library == "unknown" and call.target.api == "sdk"
             ),
             edit, manual,

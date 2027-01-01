@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .analysis import AICall, Project, State, is_none, keyword
 from .call_rules import (
     CHAT_TOKENS, DEFAULT_TIMEOUT_SECONDS, TIMEOUT, FixOptions, _IN_OPTIONS, _MAYBE_LIMITED, _SERVER, _SET_ELSEWHERE,
@@ -9,6 +11,7 @@ from .call_rules import (
 )
 from .deadlines import Deadlines
 from .findings import Edit, Finding, Unchecked
+from .futures import Futures, Wait
 from .litellm_calls import (
     Provider, by_place, limit_of, may_set_server, may_set_timeout, providers_of, unpacks_arguments,
 )
@@ -34,11 +37,16 @@ def check_litellm(project: Project, options: FixOptions) -> tuple[list[Finding],
     if not calls:
         return findings, unchecked
     values = Values(project)
-    deadlines = Deadlines(values)
+    deadlines, futures = Deadlines(values), Futures(values)
     for call in calls:
+        limited = deadlines.covers(call)
+        wait = futures.wait(call) if limited is False else Wait.UNLIMITED
         for rule, found in (
-            (1, _check_timeout(values, call, options, deadlines.covers(call))), (3, _check_tokens(values, call, options)),
+            (1, "" if wait is Wait.LIMITED else _check_timeout(values, call, options, limited)),
+            (3, _check_tokens(values, call, options)),
         ):
+            if rule == 1 and wait is Wait.PERHAPS and isinstance(found, Finding):
+                found = replace(found, possible=True)
             if isinstance(found, Finding):
                 findings.append(found)
             elif found:
