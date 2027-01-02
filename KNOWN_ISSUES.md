@@ -3,7 +3,7 @@
 Last updated 2 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 892 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 943 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
 baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
 pass. One scan case was written when litellm was not supported. Its expectations for that call were
@@ -53,10 +53,31 @@ AI calls:
 
 - The OpenAI interface from before version 1, such as `openai.ChatCompletion.create`, is not
   checked. Each call is listed as "could not be checked", even if its settings are written in place.
-- Calls through unsupported libraries are listed as "could not be checked" only for `google-genai`,
-  `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock through `boto3`. Other
-  libraries are not mentioned. Nor is one that is loaded with `importlib.import_module`, which goes
-  for litellm too.
+- Calls through unsupported libraries are listed as "could not be checked" only for the libraries named
+  in the README, under "Limitations". Others are not mentioned. Nor is one that is loaded with
+  `importlib.import_module`, which goes for litellm too.
+- Names and calls of these libraries were read from one or two versions of each. A call that another
+  version names differently is listed only by its import, or not at all.
+- For a library that does more than run models, a file is listed if it makes or uses something that runs
+  one, such as `InferenceClient` or `Crew`. These uses are not mentioned:
+  - a `transformers` model run directly, as in `model(**inputs)`, because training code does the same, or
+    one loaded in one file and asked to `generate` in another
+  - agents of the OpenAI Agents SDK, if no file uses its `Runner`
+  - a Semantic Kernel `kernel.invoke(...)`, or a Haystack pipeline, in a file that does not make the
+    model it runs. The file that makes the model is listed
+  - searches with a LlamaIndex retriever, and DSPy's optimisers and `Evaluate`, by themselves
+  - agents hosted on Amazon Bedrock AgentCore or Vertex AI Agent Engine.
+- A file that only makes a model or agent of such a library, for another file to run, is listed too.
+- An app that uses Google ADK and imports only types from `google.genai` is also listed for
+  `google-genai`.
+- If the project has a file with the same name as a library, such as `agents.py`, an import of a name
+  that both define is taken for the project's own, wherever that file is.
+- Requests sent straight to an AI service are listed only if they use `requests` or `httpx`, are plainly
+  POST, and the address can be seen. Not mentioned are `aiohttp`, `urllib` and websockets, an address
+  from a dictionary or a setting without a default, and models on other servers, such as llama.cpp or
+  vLLM on `localhost:8000`.
+- `client.chat.completions.create` on a client of `huggingface_hub` is checked as an OpenAI-style call
+  that could not be traced, so its findings may be wrong.
 - litellm: only `completion` and `acompletion` are checked, and only if they are called by their
   imported names. A call through a variable, an attribute or a parameter, as in
   `self.llm = litellm`, is listed as "could not be checked". So is every call if the app puts its own

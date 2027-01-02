@@ -9,6 +9,7 @@ from .analysis import Project
 from .call_rules import FixOptions, check_calls
 from .findings import Finding, Unchecked
 from .grading import Grade, grade
+from .http_calls import find_http_calls
 from .litellm_rules import check_litellm
 from .other_libraries import find_other_libraries
 from .privacy import printable, redact
@@ -56,7 +57,8 @@ def _check(
     call_findings += litellm_findings
     unchecked += unknown
     unchecked += [Unchecked(rule, u.module.rel, u.node.lineno, u.reason) for u in project.unfollowed for rule in u.rules]
-    unchecked += find_other_libraries(sources, {c.node for c in project.calls if c.kind == "litellm"})
+    unchecked += find_other_libraries(project, {c.node for c in project.calls if c.kind == "litellm"})
+    unchecked += find_http_calls(project)
     return project, [*call_findings, *secret_findings, *check_project(project, partial)], secrets, unchecked
 
 

@@ -288,13 +288,23 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 - Only Python files (`.py` and `.pyw`) are read. Keys in `.env`, notebooks, YAML or version history
   are not found, and settings made in gateways, proxies or environment variables are not seen.
 - Only the OpenAI SDK, Groq SDK, Anthropic SDK, LangChain and litellm are recognised, and only the
-  LangChain models [listed above](#supported-langchain-models) are fully checked. Calls through
-  `google-genai`, `google.generativeai`, `mistralai`, `cohere`, `ollama` and Amazon Bedrock
-  (`boto3`) are listed under "Could not be checked". So is all of litellm except `completion` and
-  `acompletion`, such as its `Router`, `responses` and `embedding`, and the timeouts of Anthropic's
-  clients for other clouds, such as `AnthropicBedrock` and `AnthropicVertex`, and calls to its
-  managed agent sessions, message threads and older `completions.create`. Calls through any other
-  library are not mentioned. The report also lists files that import a supported library but show no
+  LangChain models [listed above](#supported-langchain-models) are fully checked. AI calls through
+  these are listed under "Could not be checked":
+  - model providers: Amazon Bedrock and its agents (`boto3`, `aioboto3`, `aiobotocore`), `google-genai`,
+    `google.generativeai`, `vertexai`, `azure-ai-inference`, `mistralai`, `cohere`, `ollama` and
+    `huggingface_hub`
+  - `transformers`, for its pipelines and `generate`
+  - agent frameworks: OpenAI Agents SDK, CrewAI, AutoGen, LlamaIndex, Pydantic AI, DSPy, Google ADK,
+    Claude Agent SDK, Semantic Kernel and Haystack
+  - requests sent with `requests` or `httpx` to the address of a well-known AI service, or to Ollama's
+    port 11434
+  - all of litellm except `completion` and `acompletion`, such as its `Router`, `responses` and
+    `embedding`
+  - the timeouts of Anthropic's clients for other clouds, such as `AnthropicBedrock` and
+    `AnthropicVertex`, and calls to its managed agent sessions, message threads and older
+    `completions.create`.
+
+  Calls through any other library are not mentioned. The report also lists files that import a supported library but show no
   call that could be followed. A file that only names a client as a type counts if it is an
   Anthropic client and the file passes it somewhere that cannot be followed.
 - Clients passed in as parameters, and models passed to agents, are checked where they are created,
@@ -328,7 +338,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
 
 - `source.py` reads the files, and `analysis.py` finds AI calls. `later.py` follows coroutines and
   streams to where they are awaited or read.
-- `other_libraries.py` finds AI calls made through libraries that are not supported.
+- `other_libraries.py` finds AI calls made through libraries that are not supported, which are listed in
+  `library_calls.py`. `http_calls.py` finds requests sent straight to an AI service.
 - `litellm_rules.py` holds rules 1 and 3 for litellm, and `litellm_calls.py` reads its settings.
 - `call_rules.py` and `project_rules.py` hold the rules. They use `values.py` for the values of
   settings, `passed.py` for clients passed as parameters, `reach.py` for the clients that a changed
