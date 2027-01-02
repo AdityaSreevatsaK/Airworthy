@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import argparse
 import sys
-import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, report_html, report_text
+from . import __version__, report_html, report_pdf, report_text
 from .call_rules import FixOptions
-from .fixer import KINDS, FixError, Plan, create_helper, diff, helper_text, make_plan, render, write_change
-from .privacy import hide_in_source, one_line, redact
+from .fixer import (
+    KINDS,
+    FixError,
+    Plan,
+    create_helper,
+    diff,
+    find_offers,
+    helper_text,
+    make_plan,
+    render,
+    safe_diff,
+    write_change,
+)
+from .privacy import one_line, redact
 from .report_text import clean_line
 from .scanner import ScanResult, scan
 from .source import is_python_name
@@ -58,8 +69,13 @@ def _parser() -> argparse.ArgumentParser:
     scan_cmd = commands.add_parser("scan", help="grade a project and write an HTML report")
     scan_cmd.add_argument("path", type=Path)
     scan_cmd.add_argument(
-        "-o", "--output", type=Path, default=Path("airworthy-report.html"),
-        help="where to write the report (default: airworthy-report.html in the current folder)",
+        "-o", "--output", type=Path,
+        help="where to write the HTML report (default: airworthy-report.html in the current folder, or no HTML "
+        "report if only --pdf is given)",
+    )
+    scan_cmd.add_argument(
+        "--pdf", type=Path, metavar="FILE",
+        help="save the report as a PDF, using an installed Microsoft Edge, Chrome or Chromium",
     )
     fix_cmd = commands.add_parser("fix", help="propose fixes and apply the ones you accept")
     fix_cmd.add_argument("path", type=Path)
@@ -86,15 +102,40 @@ def _fail(message: str) -> int:
 
 def _scan(args: argparse.Namespace) -> int:
     result = scan(args.path)
-    print(report_text.render(result))
-    output: Path = args.output
+    offers = find_offers(result)
+    print(report_text.render(result, offers))
+    html = report_html.render(result, offers)
+    if args.output or not args.pdf:
+        code = _write_html(result, html, args.output or Path("airworthy-report.html"))
+        if code:
+            return code
+    return _write_pdf(result, html, args.pdf) if args.pdf else 0
+
+
+def _write_html(result: ScanResult, html: str, output: Path) -> int:
     try:
         if output.exists() and report_html.MARKER not in output.read_text("utf-8", errors="replace"):
             return _fail(f"{output} exists and is not an Airworthy report, so it was not replaced. Use --output.")
-        output.write_text(report_html.render(result), encoding="utf-8")
+        output.write_text(html, encoding="utf-8")
     except OSError as exc:
         return _fail(f"could not write the report to {output} ({type(exc).__name__})")
     print(clean_line(result, f"HTML report: {output.resolve()}"))
+    return 0
+
+
+def _write_pdf(result: ScanResult, html: str, output: Path) -> int:
+    try:
+        report_pdf.write(html, output)
+    except FileExistsError:
+        return _fail(f"{output} exists and is not an unchanged Airworthy PDF, so it was not replaced. Choose another file.")
+    except report_pdf.PdfError as exc:
+        return _fail(
+            f"no PDF was saved: {exc}. Instead, save the HTML report with --output, open it in a browser and print "
+            "it to PDF."
+        )
+    except OSError as exc:
+        return _fail(f"could not write the PDF to {output} ({type(exc).__name__})")
+    print(clean_line(result, f"PDF report: {output.resolve()}"))
     return 0
 
 
@@ -149,22 +190,6 @@ def _fix(args: argparse.Namespace) -> int:
     return 1 if tally.failed else 0
 
 
-def _safe_diff(result: ScanResult, before: str, after: str, name: str) -> str:
-    """The only way to show scanned code. Secrets and personal data are masked before the two texts are compared.
-
-    Masking a finished diff is not enough: it holds the source spelling, with escapes and line
-    breaks, and perhaps only part of a secret.
-    """
-    try:
-        shown_before, hidden_before = hide_in_source(before, result.secrets)
-        shown_after, hidden_after = hide_in_source(after, result.secrets)
-    except (SyntaxError, tokenize.TokenError, ValueError, RecursionError, MemoryError) as exc:
-        raise FixError("the change could not be shown without the risk of showing a secret") from exc
-    if hidden_before != hidden_after:
-        raise FixError("part of the change is inside hidden text that may hold a secret, so make it by hand")
-    return result.clean(diff(shown_before, shown_after, clean_line(result, name)))
-
-
 def _review(result: ScanResult, plan: Plan, tally: Tally) -> None:
     refused_helpers: set[Path] = set()
     for path in plan.helpers:
@@ -196,7 +221,7 @@ def _review(result: ScanResult, plan: Plan, tally: Tally) -> None:
             print(f"\n--- {clean_line(result, file.source.rel)}: {kind}\n{EXPLANATIONS[kind]}\n")
             try:
                 proposed = render(file, accepted | {kind})
-                print(_safe_diff(result, text, proposed, file.source.rel))
+                print(safe_diff(result, text, proposed, clean_line(result, file.source.rel)))
                 if not _ask(f"\nApply this {kind} change?"):
                     tally.declined += 1
                     continue

@@ -84,7 +84,7 @@ def test_calls_that_cannot_be_followed_are_listed_beside_ones_that_can(check, co
     alone, result = check(followed), check(followed + code)
     assert alone.unchecked == []
     assert {u.rule_id for u in result.unchecked} == rules
-    assert "but the grade cannot be higher than B" in " ".join(result.grade.notes)
+    assert "the grade stays at B or lower" in " ".join(result.grade.notes)
     for report in (render_text(result), render_html(result)):
         assert f"app.py:{result.unchecked[0].line}" in report
 

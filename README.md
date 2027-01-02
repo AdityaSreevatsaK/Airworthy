@@ -28,6 +28,7 @@ pip install -e ".[dev]"              # also needed for the demo and the tests
 ```
 airworthy scan PATH                  # terminal summary and an HTML report
 airworthy scan PATH -o report.html   # choose where the report goes
+airworthy scan PATH --pdf report.pdf # save the report as a PDF instead
 airworthy fix PATH                   # review fixes one at a time
 airworthy fix PATH --only timeout --timeout 20
 airworthy fix PATH --only tokens --max-tokens 1500
@@ -35,6 +36,30 @@ airworthy fix PATH --only tokens --max-tokens 1500
 
 The report is written to `airworthy-report.html` in the current folder unless you choose another
 place. An existing file is replaced only if it is an earlier Airworthy report.
+
+The report is one page that works offline and can be printed on A4. It starts with a plain answer, the
+score on a scale of the grades, and what to do first. It then lists everything to do, in order, with the
+points that each check costs today. Next, it asks each of the ten checks as a question, with the results
+below, shows how 100 points became the score, line by line, and describes each finding.
+
+- **Pass:** nothing was found in the code that was checked. It is not a guarantee.
+- **Gap:** a safeguard is missing.
+- **Possible:** it may be a gap. A person needs to confirm it, and it costs half the points.
+- **Not checked:** some or all of it is out of sight or could not be read.
+
+Each finding has a [level](#levels), and is marked "Easy fix" if `airworthy fix` would offer the change, or
+"Needs a developer" if not, with the reason if there is one to give.
+
+The report shows the `airworthy fix` command. A relative path, such as `apps/shop`, is shown as you typed
+it. For a path that is absolute, starts with `~` or contains `..`, only the last folder or file name is
+shown, so the folders around the project, which may hold your user name, stay out of the report. Names of
+files and folders inside the project are always shown.
+
+`--pdf` needs Microsoft Edge, Chrome or Chromium on the computer. It runs the browser without a window,
+with a temporary profile and no network access. Add `-o` to get the HTML report as well. An existing PDF is
+replaced only if Airworthy made it and it has not been changed since, for example by adding notes. If no PDF
+can be made, open the HTML report in a browser and print it. A Chromium installed as a snap may not be able to
+read the temporary files.
 
 ## Demo script
 
@@ -49,7 +74,7 @@ cp -r examples/messy_app demo/messy_app
 
 1. **It works, so what is wrong?** Run it with a fake AI: no network, no key.
    `python examples/run_with_fake_ai.py demo/messy_app`
-2. **Scan it.** Open `demo/before.html` and start with the grade and the biggest risks.
+2. **Scan it.** Open `demo/before.html` and start with the answer, the score and the main reasons.
    `airworthy scan demo/messy_app -o demo/before.html`
 3. **Fix it.** Answer `y` to accept each change, or press Enter to decline.
    `airworthy fix demo/messy_app`
@@ -66,23 +91,38 @@ cp -r examples/messy_app demo/messy_app
 
 ## The ten rules
 
-| # | Rule | Severity | Automatic fix |
+| # | Rule | Level | Automatic fix |
 |---|---|---|---|
-| 1 | No explicit timeout | High for LangChain or `timeout=None`, medium for OpenAI, Anthropic and litellm, low for Groq | Yes |
-| 2 | Failed AI calls not handled | High, or medium if errors are silently ignored | |
-| 3 | No limit on answer length | Medium | Yes |
-| 4 | AI call not logged | Medium | Yes |
-| 5 | Secret written in code | Critical | |
-| 6 | Prompts scattered through the code | Low | |
-| 7 | Model name repeated across files | Low | |
-| 8 | Agent loop with no step limit | High or medium, low if a limit is set but not used | |
-| 9 | Possible personal data in prompts or logs | Medium, always "possible" | |
-| 10 | No tests of answer quality | Medium | |
+| 1 | No explicit timeout | Serious for LangChain or `timeout=None`, Significant for OpenAI, Anthropic and litellm, Minor for Groq | Yes |
+| 2 | Failed AI calls not handled | Serious, or Significant if errors are silently ignored | |
+| 3 | No limit on answer length | Significant | Yes |
+| 4 | AI call not logged | Moderate | Yes |
+| 5 | Secret written in code | Urgent | |
+| 6 | Prompts scattered through the code | Housekeeping | |
+| 7 | Model name repeated across files | Housekeeping | |
+| 8 | Agent loop with no step limit | Serious or Significant, Minor if a limit is set but not used | |
+| 9 | Possible personal data in prompts or logs | Significant, always "possible" | |
+| 10 | No tests of answer quality | Moderate | |
 
 Findings that cannot be settled by reading the code are marked "possible". This includes a missing
 timeout on a client that no call could be linked to, and a setting whose default is `None` in a
-settings class. Severities for rules 1 and 8 follow each library's real defaults, listed with versions in
+settings class. Levels for rules 1 and 8 follow each library's real defaults, listed with versions in
 [docs/library-defaults.md](docs/library-defaults.md).
+
+### Levels
+
+| Level | What it means | Points |
+|---|---|---|
+| Urgent | A key or password appears to be in the code; deal with it today. | 20 |
+| Serious | The app can hang, crash or run on without a stop. | 10 |
+| Significant | Long waits, large bills or exposed personal details are plausible. | 5 |
+| Moderate | The app may work, but the team could not see or measure a problem. | 5 |
+| Minor | A limit exists, but it is not the one you chose. | 2 |
+| Housekeeping | Nothing is failing; this makes later changes safer. | 2 |
+
+A level says what is at stake, not how certain the finding is. That is what "possible" is for.
+
+### Details of the rules
 
 - **Rule 1:** a limit set around an async call, such as `asyncio.wait_for` or `asyncio.timeout`,
   counts as a timeout. So does `future.result(timeout=...)` for a call given to an executor, but only if
@@ -185,12 +225,12 @@ the project is followed.
 
 Each app starts at 100 and loses points for every finding:
 
-- Critical 20, high 10, medium 5, low 2. A "possible" finding costs half.
+- Urgent 20, Serious 10, Significant and Moderate 5, Minor and Housekeeping 2. A "possible" finding costs half.
 - One rule can cost at most twice its most expensive finding, so one repeated issue does not
   decide the grade.
 - **A** is 95 or more, **B** 80, **C** 65, **D** 40 and **F** below 40.
 - A confirmed key in the code limits the grade to D, however many other fixes are made.
-- Any other high or critical finding, even a possible one, limits the grade to B. That includes a key
+- Any other finding rated Urgent or Serious, even a possible one, limits the grade to B. That includes a key
   in a test file, which costs 10 points instead of 20.
 - Settings and safeguards that could not be checked cost no points, but limit the grade to B, and
   the verdict says so if the app would otherwise have had an A.
@@ -297,6 +337,8 @@ joined strings, a file cannot be scanned either, and is listed as not read.
   `node_errors.py` for errors inside their nodes.
 - `privacy.py` keeps secrets and personal data out of the output, and `grading.py` works out the
   score.
+- `report_text.py` writes the terminal summary, and `report_html.py` the HTML report, with its styles in
+  `report_style.py`. `report_pdf.py` saves it as a PDF.
 - `fixer.py` makes the changes, and `layout.py` decides where the logging file goes.
 
 ## Related work

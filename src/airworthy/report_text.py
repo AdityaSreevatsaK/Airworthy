@@ -6,6 +6,7 @@ import textwrap
 from itertools import groupby
 
 from .findings import RULES, Finding, Unchecked
+from .fixer import Offers, find_offers
 from .privacy import hide_phones, one_line
 from .scanner import ScanResult
 
@@ -45,8 +46,7 @@ def by_rule(findings: list[Finding]) -> list[tuple[int, list[Finding]]]:
 
 def coverage_notes(result: ScanResult) -> list[str]:
     notes = list(result.grade.notes)
-    listed = {u.file for u in result.unchecked}  # already named, with the reason
-    untraced = [file for file in result.untraced if file not in listed]
+    untraced = untraced_files(result)
     if untraced:
         notes.append("These files import a supported AI library, but no AI call in them could be followed: " + _some(untraced))
     if result.tests_with_calls:
@@ -54,6 +54,11 @@ def coverage_notes(result: ScanResult) -> list[str]:
     if result.links:
         notes.append("Links to other files or folders are not followed: " + _some(result.links))
     return notes
+
+
+def untraced_files(result: ScanResult) -> list[str]:
+    named = {u.file for u in result.unchecked}  # already named, with the reason
+    return [file for file in result.untraced if file not in named]
 
 
 def _some(names: list[str]) -> str:
@@ -73,16 +78,18 @@ def unchecked_places(unchecked: list[Unchecked]) -> list[tuple[str, str]]:
         setting = _SETTING.get(item.rule_id, "AI call")
         places.setdefault((item.file, item.line, item.reason), []).append(setting)
     return [
-        (f"{file}:{line}", f"{_listed(list(dict.fromkeys(names)))}: {reason}")
+        (f"{file}:{line}", f"{listed(list(dict.fromkeys(names)))}: {reason}")
         for (file, line, reason), names in places.items()
     ]
 
 
-def _listed(names: list[str]) -> str:
+def listed(names: list[str]) -> str:
     return " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
 
 
-def render(result: ScanResult) -> str:
+def render(result: ScanResult, offers: Offers | None = None) -> str:
+    offers = offers or find_offers(result)
+
     def wrap(text: str, indent: str, first: str | None = None) -> str:
         return _wrap(clean_line(result, text), indent, first)  # before a line break can split a secret
 
@@ -104,7 +111,7 @@ def render(result: ScanResult) -> str:
         out += ["", "-" * WIDTH, f"{rule.title}  [rule {rule_id}, {len(group)} found]", wrap(rule.why, "  ")]
         previous_fix = ""
         for finding in group:
-            label = finding.severity.upper() + (", possible" if finding.possible else "")
+            label = finding.level.name.upper() + (", possible" if finding.possible else "")
             place = clean_line(result, f"  {finding.file}:{finding.line}  [{label}]")
             out += ["", place, wrap(finding.message, "    ")]
             fix = "as above." if finding.fix == previous_fix else finding.fix
@@ -118,7 +125,7 @@ def render(result: ScanResult) -> str:
         ]
         out += [wrap(f"{place}  {text}", "    ", "  ") for place, text in unchecked_places(result.unchecked)]
     out += ["", "=" * WIDTH]
-    if any(f.edit for f in result.findings):
-        kinds = sorted({KIND_BY_RULE[f.rule_id] for f in result.findings if f.edit})
+    if offers.easy:
+        kinds = sorted({KIND_BY_RULE[f.rule_id] for f in offers.easy})
         out.append(f"Some of these can be fixed for you, with your approval ({', '.join(kinds)}): airworthy fix PATH")
     return result.clean("\n".join(out))

@@ -87,7 +87,7 @@ def test_a_folder_that_cannot_be_opened_limits_the_grade(scanned, monkeypatch):
     result = scanned({"vault/keys.py": KEY})
     assert result.grade.letter == "C" and "Not a full result" in result.grade.verdict
     assert "Not read: vault: folder could not be opened (PermissionError)" in render_text(result)
-    assert "2 Python files" in render_text(result) and 'class="ok"' not in render_html(result)
+    assert "2 Python files" in render_text(result) and 'class="chip pass"' not in render_html(result).split('<ul class="card checks">')[1]
 
 
 @pytest.mark.parametrize("coding", ["Encoding: base64", "coding: rot13", "output encoding=hex", "coding: undefined"])
