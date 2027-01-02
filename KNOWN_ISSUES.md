@@ -3,7 +3,7 @@
 Last updated 2 January 2027.
 
 **Status:** this is an early version. The sample demo works (F 4, 13 accepted fixes, D 44, and A for
-the tidy app), and all 884 tests pass. The original acceptance set was not found, so it was rebuilt
+the tidy app), and all 892 tests pass. The original acceptance set was not found, so it was rebuilt
 on 31 December 2026: 16 fix cases with recovered inputs and 26 new scan cases. Its results are a new
 baseline, not a repeat of earlier ones. On this version, 16 of 16 fix cases and 26 of 26 scan cases
 pass. One scan case was written when litellm was not supported. Its expectations for that call were

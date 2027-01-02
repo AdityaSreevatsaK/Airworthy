@@ -142,12 +142,17 @@ main{max-width:none;padding:0}
 h2{margin-top:22px}
 h2,h3,.lead,.key,.head,.finding>p{break-after:avoid}
 .card,.note,.finding{box-shadow:none}
-.hero,.note,.command,.key,.sum,.steps li,.checks li,.places li,tr,p{break-inside:avoid}
+.hero,.note,.command,.key,.sum,.steps li,.checks li,.finding,.small,.places li,tr,p{break-inside:avoid}
 p{orphans:3;widows:3}
 .hero{padding:20px 26px 14px}.first{margin-top:14px;padding:9px 16px}.scale{margin-top:16px}
 a{color:inherit;text-decoration:none}
 .jump{display:none}
-.checks,.steps,.finding{-webkit-box-decoration-break:clone;box-decoration-break:clone}
+/* A box around a list that crosses pages would be stretched to the foot of the page, so each row has its own.
+Only a finding too long for one page is split, and then each part is closed. */
+.checks,.steps{border:0;background:none}
+.checks li,.checks li:last-child,.steps li,.steps li:last-child{background:#fff;border:1px solid var(--line);
+border-radius:8px;margin-top:4px}
+.finding{-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .finding{padding:16px 18px}.places li{padding:4px 10px;margin-top:3px}.checks li{padding:9px 16px}.steps li{padding:6px 16px}
 /* Dark text, borders and no white on colour: a printer may leave out every background. */
 .hero{background:#eef3f9;color:var(--ink);border:2px solid var(--navy)}
