@@ -1303,6 +1303,35 @@ class Project:
                 return [m for m in self._by_suffix.get(rest, []) if m.dotted == rest]
         return []
 
+    def has_own(self, dotted: str, near: Module, seen: frozenset[Module] = frozenset()) -> bool:
+        """Whether an imported name, such as `agents.Runner`, is the project's own and not an installed package's.
+
+        A file may share its name with a package, so it has to define the name. `near` is the file that uses it.
+        """
+        parts = dotted.split(".")
+        for length in range(len(parts), 0, -1):
+            files = [m for m in self._named(".".join(parts[:length])) if m is not near and m not in seen]
+            if length == len(parts) == 1:  # only the name of a module: one that an import finds from the top
+                files = [m for m in files if m.dotted.removeprefix("src.") == dotted]
+            if files:
+                return length == len(parts) or any(self._defines(m, parts[length], seen | {near}) for m in files)
+        return False
+
+    def _defines(self, module: Module, name: str, seen: frozenset[Module]) -> bool:
+        place = (module.tree, name)
+        if any(place in kept for kept in (module.bindings, module.opaque, module.defined, module.class_defs)):
+            return True
+        if (module.tree, "__getattr__") in module.defined:
+            return True
+        package = module.dotted.rpartition(".")[2]
+        if any(
+            origin.partition(".")[0] != package or self.has_own(origin, module, seen)
+            for origin in module.import_options.get(name, ())
+        ):
+            return True
+        stars = module.import_options.get("*", ())
+        return any(self.has_own(f"{origin[:-1]}{name}", module, seen) for origin in stars)
+
     def _candidates(self, dotted: str, near: Module | None) -> list[Module]:
         """The files that an import may mean. There are none if it comes from outside the project.
 

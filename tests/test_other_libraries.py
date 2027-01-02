@@ -92,3 +92,104 @@ def test_a_file_that_imports_only_error_types_is_not_listed(check):
 def test_the_projects_own_pyw_module_is_not_taken_for_the_library(check, tmp_path):
     (tmp_path / "cohere.pyw").write_text("def chat(x): return x", encoding="utf-8")
     assert check(app="import cohere\ncohere.chat('x')").unchecked == []
+
+
+# Library, and code whose last line makes the call.
+NAMED = [
+    ("boto3 (Amazon Bedrock)", "import boto3\nc = boto3.client('bedrock-agent-runtime')\nc.invoke_agent(agentId='a')"),
+    ("aioboto3 (Amazon Bedrock)", "import aioboto3\nclass C:\n    def __init__(self): self.s = aioboto3.Session()\n"
+                                  "    async def f(self):\n"
+                                  "        async with self.s.client('bedrock-runtime') as c:\n"
+                                  "            return await c.converse(modelId='m')"),
+    ("vertexai", "from vertexai.generative_models import GenerativeModel\nchat = GenerativeModel('m').start_chat()\n"
+                 "chat.send_message('x')"),
+    ("azure-ai-inference", "from azure.ai.inference.aio import ChatCompletionsClient as C\nasync def f():\n"
+                           "    async with C(endpoint='e') as c:\n        await c.complete(messages=[])"),
+    ("huggingface_hub", "from huggingface_hub import InferenceClient\nc = InferenceClient()\n"
+                        "c.chat_completion([])"),
+    ("transformers", "from transformers import pipeline\npipe = pipeline('text-generation')\npipe('x')"),
+    ("transformers", "from transformers import AutoModelForCausalLM\n"
+                     "m = AutoModelForCausalLM.from_pretrained('m').to('cuda')\nm.generate(1)"),
+    ("OpenAI Agents SDK", "import asyncio\nfrom agents import Agent, Runner\na = Agent(name='x')\n"
+                          "asyncio.run(Runner.run(a, 'x'))"),
+    ("CrewAI", "from crewai import Crew\nclass T:\n    def __init__(self): self.crew = Crew(agents=[], tasks=[])\n"
+               "    def go(self): return self.crew.kickoff()"),
+    ("AutoGen", "from autogen_agentchat.teams import RoundRobinGroupChat\n"
+                "from autogen_ext.models.openai import OpenAIChatCompletionClient\n"
+                "team = RoundRobinGroupChat([OpenAIChatCompletionClient(model='m')])\nteam.run_stream(task='x')"),
+    ("AutoGen", "import autogen\nu = autogen.UserProxyAgent('u')\nu.initiate_chat(None, message='x')"),
+    ("LlamaIndex", "from llama_index.core import load_index_from_storage\nindex = load_index_from_storage(None)\n"
+                   "index.as_query_engine().query('x')"),
+    ("Pydantic AI", "from pydantic_ai import Agent\na = Agent[int, str]('m')\na.run_sync('x')"),
+    ("DSPy", "import dspy\nclass R(dspy.Module):\n    def __init__(self): self.r = dspy.ChainOfThought('q -> a')\n"
+             "    def forward(self, q): return self.r(q=q)"),
+    ("Google ADK", "from google.adk.runners import InMemoryRunner\nr = InMemoryRunner(agent=None)\nr.run_async()"),
+    ("Claude Agent SDK", "from claude_agent_sdk import query\nasync def f():\n    async for m in query(): pass"),
+    ("Semantic Kernel", "from semantic_kernel import Kernel\nk = Kernel()\nk.invoke_prompt('x')"),
+    ("Haystack", "from haystack.components.generators.chat import OpenAIChatGenerator\nOpenAIChatGenerator().run([])"),
+]
+
+
+@pytest.mark.parametrize("library, code", NAMED)
+def test_model_calls_of_other_ai_libraries_are_named(check, library, code):
+    assert places(check(app=code)) == {("app.py", len(code.splitlines()), library)}
+
+
+@pytest.mark.parametrize("library, code", [
+    ("aioboto3 (Amazon Bedrock)", "import aioboto3\nasync def f(session):\n"
+                                  "    async with session.client('bedrock-runtime') as c: await c.converse()"),
+    ("CrewAI", "from crewai.project import CrewBase\n@CrewBase\nclass C:\n    def crew(self): return 1"),
+    ("DSPy", "import dspy\nclass R(dspy.Module):\n    def __init__(self, step): self.step = step"),
+    ("Google ADK", "from google.adk.agents import Agent\nroot_agent = Agent(name='x', model='m')"),
+    ("transformers", "from transformers import AutoModelForCausalLM\n"
+                     "def load(): return AutoModelForCausalLM.from_pretrained('m'), 1\nm, n = load()\nm.generate(1)"),
+    ("huggingface_hub", "from huggingface_hub import InferenceClient\nclient = InferenceClient('m')"),
+])
+def test_an_import_that_leads_to_a_model_is_named_if_its_calls_cannot_be_followed(check, library, code):
+    result = check(app=code)
+    assert places(result) == {("app.py", 1, library)}
+    assert all(u.reason.endswith("its calls could not be followed") for u in result.unchecked)
+
+
+@pytest.mark.parametrize("code", [
+    "import aioboto3\nasync def f():\n    async with aioboto3.Session().client('s3') as c: await c.converse()",
+    "from huggingface_hub import HfApi, snapshot_download\nsnapshot_download('m')\nHfApi().list_models()",
+    "from huggingface_hub import InferenceClient\ndef f(c: InferenceClient | None) -> list[InferenceClient]: return [c]",
+    "from transformers import AutoConfig, AutoTokenizer\nAutoTokenizer.from_pretrained('m').encode('x')",
+    "from transformers import AutoModelForCausalLM, Trainer\n"
+    "Trainer(model=AutoModelForCausalLM.from_pretrained('m')).train()",
+    "from agents import Agent, function_tool\n@function_tool\ndef t(): return 1\na = Agent(name='x', tools=[t])",
+    "from autogen_core.models import UserMessage\nUserMessage(content='x', source='y')",
+    "from pydantic_ai import ModelRetry, RunContext\ndef f(c: RunContext): raise ModelRetry('x')",
+    "from llama_index.core.llms import ChatMessage\nChatMessage(role='user')",
+    "from haystack import Pipeline\np = Pipeline()\np.run({})",
+])
+def test_uses_of_ai_libraries_that_run_no_model_are_not_listed(check, code):
+    assert check(app=code).unchecked == []
+
+
+OWN_RUNNER = "class Runner:\n    @staticmethod\n    def run(q): return q\n"
+
+
+@pytest.mark.parametrize("files", [
+    {"agents.py": OWN_RUNNER, "app.py": "from agents import Runner\nRunner.run('x')"},
+    {"back/agents.py": OWN_RUNNER, "back/app.py": "from agents import Runner\nRunner.run('x')"},
+    {"back/agents.py": OWN_RUNNER, "back/app.py": "import agents\nagents.Runner.run('x')"},
+    {"back/agents/__init__.py": "from .base import *", "back/agents/base.py": OWN_RUNNER,
+     "back/app.py": "from agents import Runner\nRunner.run('x')"},
+    {"back/ollama.py": "def ask(q): return q", "back/app.py": "import ollama\nollama.ask('x')"},
+])
+def test_the_projects_own_module_is_not_taken_for_a_library_in_any_folder(tmp_path, files):
+    write(tmp_path, files)
+    assert scan(tmp_path).unchecked == []
+
+
+def test_a_folder_named_like_a_library_does_not_hide_the_library(tmp_path):
+    write(tmp_path, {"agents/__init__.py": "", "agents/go.py": "from agents import Runner\nRunner.run_sync(1, 'x')"})
+    assert places(scan(tmp_path)) == {("agents/go.py", 2, "OpenAI Agents SDK")}
+
+
+def write(root, files):
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")

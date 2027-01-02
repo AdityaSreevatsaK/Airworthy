@@ -14,51 +14,13 @@ import re
 from collections import defaultdict
 from collections.abc import Set
 
-from .analysis import SAFEGUARDS, Binding, Module, build_module, literal_text
+from .analysis import SAFEGUARDS, Binding, Module, Project, attr_name, literal_text
 from .findings import Unchecked
-from .source import SourceFile, is_python_name
+from .library_calls import BEDROCK_SERVICES, LIBRARIES, NEEDS_GENERATE
 
-_BEDROCK = "bedrock-runtime"
-# Imported package -> (name in the report, the rest of the path of a call that runs a model).
-_LIBRARIES = {
-    package: (name, re.compile(calls))
-    for package, name, calls in (
-        (
-            "litellm", "litellm",
-            r"(\w+\.)*((Router\(\)\.)?(a?(completion|text_completion|responses|embedding|image_generation|"
-            r"transcription|speech|moderation|rerank)(_with_retries)?|a?batch_completion\w*)|"
-            r"(LiteLLM|Router)\(\)\.chat\.completions\.a?create)",
-        ),
-        (
-            "google.genai", "google-genai",
-            r"(client\.)?Client\(\)\.(aio\.)?(models\.(generate_(content|content_stream|images|videos)|"
-            r"embed_content|edit_image|upscale_image)|chats\.create\(\)\.send_message(_stream)?|"
-            r"interactions\.create|live\.connect)",
-        ),
-        (
-            "google.generativeai", "google.generativeai",
-            r"((\w+\.)*GenerativeModel(\.from_cached_content)?\(\)\.(generate_content|start_chat\(\)\.send_message)|"
-            r"embed_content)(_async)?",
-        ),
-        (
-            "mistralai", "mistralai",
-            r"(\w+\.)*Mistral(Client|AsyncClient)?\(\)\.(chat(_stream)?|embeddings|"
-            r"((chat|agents|fim)\.(complete|stream|parse|parse_stream)|embeddings\.create|ocr\.process|"
-            r"conversations\.(start|append)(_stream)?)(_async)?)",
-        ),
-        (
-            "cohere", "cohere",
-            r"(\w+\.)*(Async)?\w*Client(V2)?\(\)\.(v2\.)?"
-            r"(chat|chat_stream|generate|generate_stream|embed|rerank|classify|summarize)",
-        ),
-        ("ollama", "ollama", r"((Async)?Client\(\)\.)?(chat|generate|embed|embeddings)"),
-        (
-            "boto3", "boto3 (Amazon Bedrock)",
-            rf"((session\.)?Session\(\)\.)?client\({_BEDROCK}\)\."
-            r"(converse|converse_stream|invoke_model|invoke_model_with_response_stream)",
-        ),
-    )
-}
+_AWS_PACKAGES = {"boto3", "aioboto3", "aiobotocore"}
+_AWS_CLIENT = re.compile(r"(aioboto3|boto3|aiobotocore)\..*\b(create_)?client")
+_BRACKETS = re.compile(r"\([^()]*\)")
 # Steps that change the settings of a client or the form of the answer, but not which call is made.
 _SAME_CALL = re.compile(r"\.(with_options\(\)|copy\(\)|with_raw_response|with_streaming_response|beta)(?=\.)")
 # Imports that only serve to catch errors, such as `ollama.ResponseError` and `litellm.exceptions.Timeout`.
@@ -69,38 +31,37 @@ _MAX_DEPTH = 40  # names followed one after another; generated code can have far
 _NOTHING: frozenset[str] = frozenset()
 
 
-def find_other_libraries(sources: list[SourceFile], checked: Set[ast.AST] = frozenset()) -> list[Unchecked]:
+def find_other_libraries(project: Project, checked: Set[ast.AST] = frozenset()) -> list[Unchecked]:
     """AI calls made through unsupported libraries, or the import where no call can be followed.
 
     `checked` holds the litellm calls that the rules look at.
     """
-    own = {_top_module(source) for source in sources}
     found = []
-    for source in sources:
-        if source.tree is None or source.is_test:
-            continue
-        # An ollama.py that imports ollama means the library, not itself.
-        imported = _imported_libraries(source.tree, own - {source.path.stem})
+    for module in project.app_modules:
+        imported = _imported_libraries(project, module)
         if not imported:
             continue
-        tracer = _Tracer(build_module(source), imported.keys(), checked)
+        tracer = Tracer(project, module, imported.keys(), checked)
         calls = tracer.calls()
-        for package, line in imported.items():
-            name = _LIBRARIES[package][0]
-            if package == "litellm":
-                found += [Unchecked(r, source.rel, *place) for place in _litellm_places(tracer, calls[package], line)
-                          for r in SAFEGUARDS]
-                continue
+        if "litellm" in imported:
+            places = _litellm_places(tracer, calls["litellm"], imported.pop("litellm"))
+            found += [Unchecked(rule, module.rel, *place) for place in places for rule in SAFEGUARDS]
+        by_name: dict[str, list[str]] = defaultdict(list)
+        for package in imported:
+            by_name[LIBRARIES[package].name].append(package)
+        for name, packages in by_name.items():
             places = [(at, f"{name} is not a supported library, so this call was not checked")
-                      for at in sorted(calls[package])]
-            if not places and line is not None:
-                places = [(line, f"{name} is not a supported library. It is imported here, but its calls "
-                                 "could not be followed")]
-            found += [Unchecked(rule, source.rel, at, reason) for at, reason in places for rule in SAFEGUARDS]
+                      for at in sorted(set().union(*(calls[package] for package in packages)))]
+            if not places and tracer.judged.isdisjoint(packages):
+                lines = [tracer.unseen_use(package, imported[package]) for package in packages]
+                reason = (f"{name} is not a supported library. It is imported here, but its calls "
+                          "could not be followed")
+                places = [(line, reason) for line in sorted(filter(None, lines))[:1]]
+            found += [Unchecked(rule, module.rel, at, reason) for at, reason in places for rule in SAFEGUARDS]
     return found
 
 
-def _litellm_places(tracer: _Tracer, calls: set[int], imported: int | None) -> list[tuple[int, str]]:
+def _litellm_places(tracer: Tracer, calls: set[int], imported: int | None) -> list[tuple[int, str]]:
     if calls:
         reason = "only litellm's completion and acompletion are checked, if called by those names, so this was not checked"
         return [(line, reason) for line in sorted(calls)]
@@ -112,37 +73,29 @@ def _litellm_places(tracer: _Tracer, calls: set[int], imported: int | None) -> l
     return [(used, "litellm is used here in a way that could not be followed")] if used is not None else []
 
 
-def _top_module(source: SourceFile) -> str:
-    """The first part of the name a file is imported by: `shop` for shop/app.py, src/shop/app.py and shop.pyw."""
-    first = source.rel.removeprefix("src/").split("/")[0]
-    return first.rpartition(".")[0] if is_python_name(first) else first
-
-
 def _package(dotted: str) -> str | None:
-    return next((package for package in _LIBRARIES if f"{dotted}.".startswith(f"{package}.")), None)
+    return next((package for package in LIBRARIES if f"{dotted}.".startswith(f"{package}.")), None)
 
 
-def _imported_libraries(tree: ast.Module, own: set[str]) -> dict[str, int | None]:
+def _imported_libraries(project: Project, module: Module) -> dict[str, int | None]:
     """The unsupported libraries a file imports, with the line, or None if it imports only their error types.
 
-    `own` are the project's modules, which come first.
+    The project's modules come first.
     """
     lines: dict[str, int | None] = {}
     names_bedrock = False
-    for node in ast.walk(tree):
+    for node in module.nodes:
         if isinstance(node, ast.Constant):
-            names_bedrock = names_bedrock or node.value == _BEDROCK
+            names_bedrock = names_bedrock or node.value in BEDROCK_SERVICES
         for _, _, dotted in _imports(node):
             package = _package(dotted)
-            if package is None or package in own:
+            if package is None or project.has_own(dotted, module):
                 continue
             if _ERROR_TYPES.search(dotted):
                 lines.setdefault(package, None)
             else:
                 lines[package] = min(node.lineno, lines.get(package) or node.lineno)
-    if not names_bedrock:
-        lines.pop("boto3", None)
-    return lines
+    return {package: line for package, line in lines.items() if names_bedrock or package not in _AWS_PACKAGES}
 
 
 def _imports(node: ast.AST) -> list[tuple[str, str, str]]:
@@ -160,24 +113,28 @@ def _imports(node: ast.AST) -> list[tuple[str, str, str]]:
 
 _ONLY_TESTS = (ast.Compare, ast.UnaryOp, ast.If, ast.While, ast.Assert, ast.Expr)
 _ONLY_LOOKS = {"setattr", "hasattr", "isinstance", "print"}
+_ONLY_TYPES = {"isinstance", "issubclass", "cast", "TypeVar"}
 
 
 def _runs_litellm(path: str) -> bool:
-    return path.startswith("litellm.") and bool(_LIBRARIES["litellm"][1].fullmatch(path[len("litellm."):]))
+    return path.startswith("litellm.") and bool(LIBRARIES["litellm"].calls.fullmatch(path[len("litellm."):]))
 
 
-class _Tracer:
+class Tracer:
     """Works out what the names in one file stand for."""
 
-    def __init__(self, module: Module, packages, checked: Set[ast.AST] = frozenset()) -> None:
+    def __init__(self, project: Project, module: Module, packages, checked: Set[ast.AST] = frozenset()) -> None:
+        self.project = project
         self.module = module
         self.packages = set(packages)
         self.checked = checked
+        self.judged: set[str] = set()  # packages with a call in OpenAI's style, which the rules already look at
         self.any_checked = any(node in checked for node in module.nodes)
         self.imported: dict[str, set[str]] = defaultdict(set)
         for node in module.nodes:
             for name, origin, _ in _imports(node):
                 self.imported[name].add(origin)
+        self._judged_calls = {call.node for call in project.calls}
         self._paths: dict[ast.AST | Binding, frozenset[str]] = {}
         self._depth = 0
 
@@ -189,12 +146,65 @@ class _Tracer:
                 continue
             handed_on = [v for v in (*node.args, *(k.value for k in node.keywords))
                          if isinstance(v, (ast.Name, ast.Attribute))]
-            for path in frozenset().union(*map(self.paths, (node.func, *handed_on))):
+            # An object that is handed on, and not its method, may also just be set up or kept.
+            methods = {path for path in self._any(handed_on) if not path.endswith(")")}
+            for path in self.paths(node.func) | methods:
                 path = _SAME_CALL.sub("", path)
                 package = _package(path)
-                if package in self.packages and _LIBRARIES[package][1].fullmatch(path[len(package) + 1:]):
-                    found[package].add(node.lineno)
+                if package in self.packages and LIBRARIES[package].calls.fullmatch(path[len(package) + 1:]):
+                    if node in self._judged_calls:
+                        self.judged.add(package)
+                    elif not self._is_own(path):
+                        found[package].add(node.lineno)
         return found
+
+    def _is_own(self, path: str) -> bool:
+        return self.project.has_own(_BRACKETS.sub("", path), self.module)
+
+    def unseen_use(self, package: str, imported: int | None) -> int | None:
+        """The import that seems to run a model with this library, although no call can be followed."""
+        if imported is None:
+            return None
+        models = LIBRARIES[package].models
+        names = [
+            node for node in self.module.nodes
+            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
+        ]
+        used = [(name, path) for name in names for path in self.paths(name) if _package(path) == package]
+        if models is None:
+            return None if any(self._is_own(path) for _, path in used) else imported
+        generates = any(isinstance(n, ast.Attribute) and n.attr == "generate" for n in names)
+        lines = [
+            self._import_line(path) for name, path in used
+            if models.fullmatch(path[len(package) + 1:])
+            and (generates or not NEEDS_GENERATE.fullmatch(path))
+            and not self._is_own(path) and not self._only_named(name)
+        ]
+        return min(lines, default=None)
+
+    def _import_line(self, path: str) -> int:
+        return min(
+            node.lineno for node in self.module.nodes for _, origin, _ in _imports(node)
+            if f"{path}.".startswith(f"{origin}.")
+        )
+
+    def _only_named(self, node: ast.AST) -> bool:
+        """Whether a class is only named as a type, as in an annotation, `list[Agent]` or `isinstance`."""
+        for parent in self.module.ancestors(node):
+            if node in self.module.annotations or node is getattr(parent, "returns", None):
+                return True
+            if isinstance(parent, (ast.ExceptHandler, ast.Compare)):
+                return True
+            if isinstance(parent, ast.Subscript) and node is parent.slice:
+                return True
+            if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.BitOr):
+                return True
+            if isinstance(parent, ast.Call) and attr_name(parent) in _ONLY_TYPES:
+                return True
+            if isinstance(parent, ast.stmt) or isinstance(parent, ast.Call) and node is parent.func:
+                return False
+            node = parent
+        return False
 
     def only_sets_litellm(self) -> bool:
         """Whether the file only changes settings, as in `litellm.success_callback = [log]`, and so makes no call."""
@@ -256,6 +266,8 @@ class _Tracer:
             return frozenset(f"{path}.{expr.attr}" for path in self.paths(expr.value))
         if isinstance(expr, (ast.Name, ast.Attribute)):
             return self._name(expr)
+        if isinstance(expr, ast.Subscript):  # a class with its types, as in `Agent[Deps, str]`
+            return frozenset(p for p in self.paths(expr.value) if p.rpartition(".")[2][:1].isupper() and p[-1] != ")")
         return _NOTHING
 
     def _name(self, expr: ast.Name | ast.Attribute) -> frozenset[str]:
@@ -279,15 +291,16 @@ class _Tracer:
         func = call.func
         made_by = self.module.definitions(func) if isinstance(func, ast.Name) else [self.module.method(func)]
         returned = [value for function in made_by for value in self.module.returned.get(function, ())]
-        service = self._service(call) if isinstance(func, (ast.Name, ast.Attribute)) else ""
-        return self._any(returned) | {
-            f"{path}({service if path.startswith('boto3.') and path.endswith('.client') else ''})"
-            for path in self.paths(func)
-        }
+        return self._any(returned) | {f"{path}({self._detail(path, call)})" for path in self.paths(func)}
+
+    def _detail(self, path: str, call: ast.Call) -> str:
+        """What a path keeps about the arguments of a call."""
+        return self._service(call) if _AWS_CLIENT.fullmatch(path) else ""
 
     def _service(self, call: ast.Call) -> str:
-        """The AWS service that `boto3.client("bedrock-runtime")` is for, if the code says."""
+        """The AWS service that `boto3.client("bedrock-runtime")` is for, if the code says and it runs models."""
         named = [k.value for k in call.keywords if k.arg == "service_name"]
         value = next(iter([*call.args[:1], *named]), None)
         options = [value, *self.module.lookup(value)] if value is not None else []
-        return _BEDROCK if any(literal_text(v) == _BEDROCK for v in options if isinstance(v, ast.Constant)) else ""
+        texts = [literal_text(v) for v in options if isinstance(v, ast.Constant)]
+        return next((text for text in texts if text in BEDROCK_SERVICES), "")
